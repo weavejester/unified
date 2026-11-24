@@ -79,6 +79,15 @@ void NWNX_Risenholm_FlushObjectUpdates(object oPlayer);
 /// @return The previous limit.
 int NWNX_Risenholm_SetObjectUpdateMessageLimit(int nLimit);
 
+/// @brief Set how many 2DAs the server keeps parsed, for scripts and for its own lookups.
+/// @note 10 and 11 by default, whatever settings.tml's 2da-user-cache-size and
+/// 2da-engine-cache-size say. A 2DA dropped from the cache is parsed from its file again when
+/// next asked for: 30 to 48 ms for visualeffects.2da.
+/// @param nUser The limit for Get2DAString, 1 to 255; 0 or less leaves it as it is.
+/// @param nEngine The limit for the engine's own lookups, 1 to 255; 0 or less leaves it.
+/// @return The previous limit for Get2DAString.
+int NWNX_Risenholm_Set2DACacheSize(int nUser, int nEngine = 0);
+
 /// @brief Executes an external command in a child process and returns STDOUT as a string.
 /// @note Use only when necessary, keep user-alterable data to a minimum, or ideally zero.
 /// @param sCmd The path of the command to execute
@@ -167,6 +176,18 @@ int NWNX_Risenholm_SetPerceptionRange(object oCreature, int nRange);
 
 /// @brief oCreature's perception range (8-11, 12 for a player character), or -1.
 int NWNX_Risenholm_GetPerceptionRange(object oCreature);
+
+/// @brief Give oMirror every drive oDriver is given from a player's drive
+/// message (movement by W A S D Q E), with the same position, facing, and keys,
+/// in the same frame, so the server moves the two alike and other players see
+/// them move together. oMirror OBJECT_INVALID stops it. A driver has one mirror
+/// at most. Only drives from a message are mirrored, in the same area only;
+/// collisions are the caller's to turn off. Returns FALSE if oDriver is no
+/// creature, or oMirror is neither a creature nor OBJECT_INVALID, or is oDriver.
+int NWNX_Risenholm_SetDriveMirror(object oDriver, object oMirror);
+
+/// @brief The creature oDriver's drives are mirrored to, or OBJECT_INVALID.
+object NWNX_Risenholm_GetDriveMirror(object oDriver);
 
 /// @brief Have oPlayer's client load sNew wherever it would load sOld, for one
 /// resource type (2002 a model; 2001 every texture type, as SetTextureOverride
@@ -610,6 +631,21 @@ int NWNX_Risenholm_GetPerceptionRange(object oCreature)
     return NWNXPopInt();
 }
 
+int NWNX_Risenholm_SetDriveMirror(object oDriver, object oMirror)
+{
+    NWNXPushObject(oMirror);
+    NWNXPushObject(oDriver);
+    NWNXCall(NWNX_Risenholm, "SetDriveMirror");
+    return NWNXPopInt();
+}
+
+object NWNX_Risenholm_GetDriveMirror(object oDriver)
+{
+    NWNXPushObject(oDriver);
+    NWNXCall(NWNX_Risenholm, "GetDriveMirror");
+    return NWNXPopObject();
+}
+
 string NWNX_Risenholm_GetAnimationReplace(object oObject, string sOld)
 {
     NWNXPushString(sOld);
@@ -641,6 +677,14 @@ int NWNX_Risenholm_SetObjectUpdateMessageLimit(int nLimit)
 {
     NWNXPushInt(nLimit);
     NWNXCall(NWNX_Risenholm, "SetObjectUpdateMessageLimit");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_Set2DACacheSize(int nUser, int nEngine = 0)
+{
+    NWNXPushInt(nEngine);
+    NWNXPushInt(nUser);
+    NWNXCall(NWNX_Risenholm, "Set2DACacheSize");
     return NWNXPopInt();
 }
 

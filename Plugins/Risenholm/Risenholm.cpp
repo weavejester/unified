@@ -38,6 +38,7 @@
 #include "API/CServerExoAppInternal.hpp"
 #include "API/CNetLayer.hpp"
 #include "API/CNetLayerPlayerInfo.hpp"
+#include "API/CNetLayerWindow.hpp"
 #include "API/CServerInfo.hpp"
 #include "API/CNWSFaction.hpp"
 #include "API/CFactionManager.hpp"
@@ -55,6 +56,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cerrno>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <sched.h>
+#include <atomic>
 #include <memory>
 #include "External/httplib.h"
 #include "API/CExoResMan.hpp"
@@ -1056,6 +1062,171 @@ NWNX_EXPORT ArgumentStack GetPerceptionRange(ArgumentStack&& args)
 {
     auto *pCreature = Utils::AsNWSCreature(Utils::GetGameObject(args.extract<ObjectID>()));
     return pCreature ? (int32_t)pCreature->m_nPerceptionRange : -1;
+}
+
+// ---------------------------------------------------------------------------
+// Drive mirrors
+// ---------------------------------------------------------------------------
+//
+// A player moving by W A S D Q E is moved on their own client at once, and
+// the client tells the server in a drive message: X and Y, the area, the
+// facing, a path counter, and the key flags. It sends one when the keys
+// change and otherwise about every half second (CClientExoAppInternal::
+// UpdateDriveMode). The server's CNWSMessage::HandlePlayerToServerInputDriveControl
+// checks the area and that the creature is commandable, clears combat mode
+// (unless combat modes are sticky), special attacks, and every action, and
+// calls AddDriveAction(0xFFFF, position, facing, counter, flags, 2). From then
+// on CNWSCreature::AIActionDrive moves the creature each AI update from the
+// key flags, through DriveUpdateLocation, until the next message. Read from
+// the 8193.37 disassembly, 2026-11-23.
+//
+// A mirror is a creature given every drive its driver is given, the same
+// arguments in the same frame, after ClearAllActions as the driver has. Both
+// are then moved by the same server code from the same messages, so other
+// players see them move together. It is for one creature carrying another
+// (the module's /debug carry mirror): a creature whose position a script
+// copies from its carrier on a timer is always a little behind, and is drawn
+// by other clients as jumping rather than walking.
+//
+// Only drives from a message are mirrored. AIActionDrive calls AddDriveAction
+// itself as it goes, and the driver's own calls must not reach the mirror a
+// second time, so the handler marks the stretch in which its call is made.
+// The drive code does not need a player (it reads the creature, its area, and
+// its walk and run rates), so an NPC mirror is driven as a PC is. The mirror
+// is not ghosted or made commandable here: the caller sees to collisions.
+//
+// Mirrors are kept by object id and checked as they are used. Ids are not
+// reused within a server run, so a destroyed driver's entry is only dead
+// weight, and a destroyed mirror's is dropped the next time it is reached.
+static std::unordered_map<ObjectID, ObjectID> s_DriveMirrors;
+static int s_nDriveFromMessage = 0;
+
+static Hooks::Hook s_DriveMessageHook = Hooks::HookFunction(&CNWSMessage::HandlePlayerToServerInputDriveControl,
+    +[](CNWSMessage *pThis, CNWSPlayer *pPlayer) -> BOOL
+    {
+        s_nDriveFromMessage++;
+        auto bRet = s_DriveMessageHook->CallOriginal<BOOL>(pThis, pPlayer);
+        s_nDriveFromMessage--;
+        return bRet;
+    }, Hooks::Order::Late);
+
+static Hooks::Hook s_AddDriveActionHook = Hooks::HookFunction(&CNWSCreature::AddDriveAction,
+    +[](CNWSCreature *pThis, uint16_t nGroupId, const Vector &vPathStart, int32_t nBearing,
+        int32_t nClientPathNumber, int32_t nDriveFlags, int32_t nNumWayPoints) -> BOOL
+    {
+        // The types are spelled out: CallOriginal takes its arguments by
+        // value, so left to deduce them it passes the Vector itself, in float
+        // registers, where the original wants its address, and every argument
+        // after it lands one register out. That crashed the server on the
+        // first drive message (2026-11-24).
+        auto bRet = s_AddDriveActionHook->CallOriginal<BOOL, CNWSCreature*, uint16_t, const Vector&,
+            int32_t, int32_t, int32_t, int32_t>(pThis, nGroupId, vPathStart, nBearing,
+            nClientPathNumber, nDriveFlags, nNumWayPoints);
+
+        if (!s_nDriveFromMessage || s_DriveMirrors.empty())
+            return bRet;
+
+        auto it = s_DriveMirrors.find(pThis->m_idSelf);
+        if (it == s_DriveMirrors.end())
+            return bRet;
+
+        auto *pMirror = Utils::AsNWSCreature(Utils::GetGameObject(it->second));
+
+        if (!pMirror)
+        {
+            s_DriveMirrors.erase(it);
+            return bRet;
+        }
+
+        // Not across areas: the driver's area was checked against the
+        // message, and the mirror's must be the same for the drive to mean
+        // anything.
+        if (pMirror->GetArea() != pThis->GetArea())
+            return bRet;
+
+        // A mirror's own AddDriveAction is not a message's, so this does not
+        // come round again even if the mirror has a mirror of its own.
+        s_nDriveFromMessage--;
+        pMirror->ClearAllActions();
+        pMirror->AddDriveAction(nGroupId, vPathStart, nBearing, nClientPathNumber, nDriveFlags, nNumWayPoints);
+        s_nDriveFromMessage++;
+
+        return bRet;
+    }, Hooks::Order::Late);
+
+// Letting go of the keys sends a message of its own, AbortDriveControl, and a
+// mirror must stop with it: without this it drove on for about a metre after
+// its driver stopped (seen in game 2026-11-24). The handler does not clear the
+// drive. If the creature is commandable and the head of its queue is a drive
+// (action 0x33), it zeroes that node's sixth parameter, the steps left
+// (m_pParameter[5], node offset 0x60), so AIActionDrive ends it on its next
+// update instead of adding a further step. A mirror's drive is ended the same
+// way. Read from the 8193.37 disassembly, 2026-11-24.
+static constexpr uint32_t DRIVE_ACTION_ID = 0x33;
+
+static Hooks::Hook s_AbortDriveMessageHook = Hooks::HookFunction(&CNWSMessage::HandlePlayerToServerInputAbortDriveControl,
+    +[](CNWSMessage *pThis, CNWSPlayer *pPlayer) -> BOOL
+    {
+        auto bRet = s_AbortDriveMessageHook->CallOriginal<BOOL>(pThis, pPlayer);
+
+        if (s_DriveMirrors.empty() || !pPlayer)
+            return bRet;
+
+        auto *pDriver = Utils::AsNWSCreature(pPlayer->GetGameObject());
+        if (!pDriver)
+            return bRet;
+
+        auto it = s_DriveMirrors.find(pDriver->m_idSelf);
+        if (it == s_DriveMirrors.end())
+            return bRet;
+
+        auto *pMirror = Utils::AsNWSCreature(Utils::GetGameObject(it->second));
+        if (!pMirror)
+            return bRet;
+
+        auto *pNode = pMirror->m_lQueuedActions.GetHead();
+        if (pNode && pNode->m_nActionId == DRIVE_ACTION_ID)
+            pNode->m_pParameter[5] = 0;
+
+        return bRet;
+    }, Hooks::Order::Late);
+
+// Give oMirror every drive oDriver is given from a player's drive message, or
+// stop with oMirror OBJECT_INVALID (which works for a driver no longer in the
+// world too). A driver has one mirror at most; nothing stops one creature
+// mirroring two drivers, so the caller keeps the pairs straight. Returns FALSE
+// if oDriver is no creature, or oMirror is neither a creature nor
+// OBJECT_INVALID, or is oDriver.
+NWNX_EXPORT ArgumentStack SetDriveMirror(ArgumentStack&& args)
+{
+    const auto oidDriver = args.extract<ObjectID>();
+    const auto oidMirror = args.extract<ObjectID>();
+
+    // Taken off by id alone, so a driver that has logged out can be cleared:
+    // a player keeps its id when it reconnects within a server run, and would
+    // otherwise come back still mirrored.
+    if (oidMirror == Constants::OBJECT_INVALID)
+    {
+        s_DriveMirrors.erase(oidDriver);
+        return 1;
+    }
+
+    if (!Utils::AsNWSCreature(Utils::GetGameObject(oidDriver)))
+        return 0;
+
+    if (oidMirror == oidDriver || !Utils::AsNWSCreature(Utils::GetGameObject(oidMirror)))
+        return 0;
+
+    s_DriveMirrors[oidDriver] = oidMirror;
+    return 1;
+}
+
+// The creature oDriver's drives are mirrored to, or OBJECT_INVALID.
+NWNX_EXPORT ArgumentStack GetDriveMirror(ArgumentStack&& args)
+{
+    const auto oidDriver = args.extract<ObjectID>();
+    auto it = s_DriveMirrors.find(oidDriver);
+    return it == s_DriveMirrors.end() ? Constants::OBJECT_INVALID : it->second;
 }
 
 NWNX_EXPORT ArgumentStack GetAnimationReplace(ArgumentStack&& args)
@@ -4233,6 +4404,36 @@ NWNX_EXPORT ArgumentStack SetObjectUpdateMessageLimit(ArgumentStack&& args)
 
     if (nLimit > 0)
         pInternal->SetGameObjectUpdateMessageLimit(nLimit);
+
+    return nOld;
+}
+
+// How many 2DAs the server keeps parsed: nUser for scripts (Get2DAString),
+// nEngine for its own lookups (item property builders, level-up, spell levels,
+// item visual effects). CTwoDimArrays keeps each as a most-recently-used list
+// and parses a 2DA again from its file whenever one it dropped is asked for.
+// The constructor sets 10 and 11 (m_nUser2daCacheSize, m_n2daCacheSize), and
+// settings.tml's server.tweaks.2da-user-cache-size and 2da-engine-cache-size
+// never reach them at startup: on dev, with both at 1000, a script's eleventh
+// 2DA still dropped the first. Their config callbacks store only the low byte
+// (mov %dl), and only when the value changes. A dropped visualeffects.2da
+// (33,502 rows) took 30 to 48 ms to parse again, progfx.2da 30 ms, spells.2da
+// 17 to 30 ms; GEARMOD reads both of the first two for every piece it draws, so
+// a server running other 2DA-heavy scripts paid that per piece (2026-11-22).
+// Both limits are one byte, so 1 to 255; 0 or less leaves one as it is. A
+// smaller limit takes effect a 2DA at a time, as Update2DACache drops one tail
+// per insert. Returns the previous user limit.
+NWNX_EXPORT ArgumentStack Set2DACacheSize(ArgumentStack&& args)
+{
+    auto nUser   = args.extract<int32_t>();
+    auto nEngine = args.extract<int32_t>();
+    auto *p2DAs  = Globals::Rules()->m_p2DArrays;
+    int32_t nOld = p2DAs->m_nUser2daCacheSize;
+
+    if (nUser > 0)
+        p2DAs->m_nUser2daCacheSize = static_cast<uint8_t>(std::min(nUser, 255));
+    if (nEngine > 0)
+        p2DAs->m_n2daCacheSize = static_cast<uint8_t>(std::min(nEngine, 255));
 
     return nOld;
 }
@@ -9672,3 +9873,635 @@ static Hooks::Hook s_EffectLossUnsummonHook = Hooks::HookFunction(&CNWSCreature:
 
         s_EffectLossUnsummonHook->CallOriginal<void>(pThis);
     }, Hooks::Order::Earliest);
+
+// ---------------------------------------------------------------------------
+// Stuck client guard
+// ---------------------------------------------------------------------------
+//
+// One client can take every other player's input away. All the netlayer's
+// windows keep their frames in ONE store (CNetLayerInternal's
+// CExoNetExtendableBuffer, at +0xa4e10): 256 blocks of 64, 16,384 frames in
+// all, and it never grows past that. A frame waiting to go to a client stays
+// there until the client acknowledges it, and nothing in the engine limits how
+// many one client may have waiting. Its only cut-off is the 60 s in-frame
+// timeout, and every frame a client sends restarts that, whether or not the
+// frame acknowledges anything.
+//
+// Production, 2026-11-21: one client stopped acknowledging at about 08:00 but
+// went on sending a frame every 1.7 s or so. By 10:11:45 its queue (16,067
+// frames, 16,128 held in all) had filled the store, and from then on
+// CNetLayerWindow::FrameReceive found no free frame for anything any client
+// sent and dropped it (GetUnusedFrame gives 0xffff, and the assert it logs is
+// at a level no server prints). The server heard nothing from anyone: players
+// froze and timed out, and rejoins got as far as "Joined as Player", whose
+// packets bypass the store, and no further. Tick rate, scripts, and SQL ran on
+// as normal, and neither log had a word of it. All of this was read from the
+// live process's memory. A firewall drop of that one client, which let the
+// timeout take it, emptied the store (338 frames held) and everyone's input
+// came back, with no restart.
+//
+// Once a second, after the engine's own UpdateStatusLoop (where that timeout
+// runs), a window in use is disconnected when:
+//   - frames are in flight to it and its acknowledgement has not moved for
+//     NWNX_RISENHOLM_NET_GUARD_STALL seconds (default 120, twice the engine's
+//     own timeout, so a client is given longer to acknowledge than it would
+//     be given to send anything at all);
+//   - it has NWNX_RISENHOLM_NET_GUARD_QUEUE frames or more waiting to go
+//     (default 4096, a quarter of the store; the largest NUI window, about
+//     165 KB, is under 200);
+//   - or, failing both, when the store is NWNX_RISENHOLM_NET_GUARD_STORE
+//     percent full (default 75): the window with the most frames waiting, if
+//     that is at least 256, as a full store with no one queueing much is not
+//     something a disconnect would mend.
+// It is disconnected exactly as the timeout does it: CNetLayerWindow::
+// FrameTimeout (8193.37, 0x2a9e8d) calls CNetLayerInternal::DisconnectPlayer
+// (id, 5838, 1, 1, ""), and CNetLayer::DisconnectPlayer(id, 5838, TRUE, "")
+// passes exactly that on (0x293110). So the player leaves as from a timeout,
+// OnClientLeave and all, and the window's ShutDown hands every frame it held
+// back to the store. Each disconnect is a warning in the log, and so is the
+// store passing each quarter of its size on the way up.
+//
+// Tested on dev 2026-11-21 through a UDP relay in front of the server, which
+// could hold back the server's frames while passing the client's, and resend
+// the client's last frame once it went quiet. That resend kept the connection
+// open past the 60 s timeout, as on production. Each rule fired at a test
+// setting (10 s; 16 frames; 10% of the store, at 1,715 held) and the player
+// left as from a timeout, OnClientLeave and all. A healthy client entering the
+// game had 134 frames waiting on dev, which the 16-frame test setting caught,
+// so keep the queue limit far above a login. Production with 8 players,
+// sampled for 5 minutes, peaked at 77 frames waiting for one client, a 2.8 s
+// wait for an acknowledgement, and 458 frames in the store.
+//
+// On unless NWNX_RISENHOLM_NET_GUARD=n.
+namespace NetGuard
+{
+
+// CNetLayerInternal is not in NWNXLib. Its windows are at +0x68, one per
+// player slot (ProcessReceivedFrames refuses a slot over 0xfe), and the frame
+// store pointer at +0xa4e10 (FrameReceive), the offsets Plugins/Experimental's
+// UFMHotfix mirrors too.
+static constexpr size_t   WINDOWS_OFFSET       = 0x68;
+static constexpr size_t   FRAME_STORE_OFFSET   = 0xa4e10;
+static constexpr uint32_t NUM_WINDOWS          = 255;
+static constexpr uint32_t APPLICATION_SERVER   = 0x800000;
+static constexpr uint32_t DISCONNECT_STRREF    = 5838;
+static constexpr uint32_t STORE_DROP_MINIMUM   = 256;
+static constexpr uint32_t FRAME_STORE_CAPACITY = 256 * 64;
+
+static_assert(sizeof(CNetLayerWindow) == 0x960, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_bWindowInUse) == 0x10, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_nPlayerId) == 0x14, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_nConnectionId) == 0x18, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_nAckExpected) == 0x1c, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_nNextFrameToSend) == 0x20, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_nNumBuffered) == 0x2c, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_lQueueOutgoingHiFrames) == 0x168, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_lQueueOutgoingLoFrames) == 0x178, "CNetLayerWindow layout changed");
+
+// The head of CExoNetExtendableBuffer: frames held at +8 (GetCurrentUsage) and
+// the most ever held at +0xc (GetMaximumUsage).
+struct FrameStore
+{
+    uint16_t m_nFirstUsedFrame;
+    uint32_t m_nCurrentBlock;
+    uint32_t m_nFramesUsed;
+    uint32_t m_nMostFramesUsed;
+    uint32_t m_nBlocks;
+    uint32_t m_nMostBlocks;
+};
+static_assert(offsetof(FrameStore, m_nFramesUsed) == 0x8, "FrameStore layout");
+static_assert(offsetof(FrameStore, m_nMostFramesUsed) == 0xc, "FrameStore layout");
+
+struct Settings
+{
+    bool bOn;
+    int32_t nStallSeconds;
+    uint32_t nQueueLimit;
+    uint32_t nStoreLimit;
+};
+
+static const Settings &GetSettings()
+{
+    static const Settings s_settings = []() -> Settings
+    {
+        Settings s;
+        s.bOn = Config::Get<bool>("NET_GUARD", true);
+        s.nStallSeconds = std::max(5, Config::Get<int>("NET_GUARD_STALL", 120));
+        s.nQueueLimit = (uint32_t)std::max(16, Config::Get<int>("NET_GUARD_QUEUE", 4096));
+        int nStorePercent = std::clamp(Config::Get<int>("NET_GUARD_STORE", 75), 10, 100);
+        s.nStoreLimit = FRAME_STORE_CAPACITY * nStorePercent / 100;
+        LOG_INFO("Stuck client guard: %s (acknowledgement stalled %d s, %u frames waiting, frame store %d%% full)",
+            s.bOn ? "on" : "off", s.nStallSeconds, s.nQueueLimit, nStorePercent);
+        return s;
+    }();
+
+    return s_settings;
+}
+
+static const bool s_bSettingsLogged = (GetSettings(), true);
+
+struct Watch
+{
+    bool bTracking = false;
+    uint32_t nConnectionId = 0;
+    uint32_t nAckExpected = 0;
+    std::chrono::steady_clock::time_point tProgress;
+};
+
+static Watch s_aWatch[NUM_WINDOWS];
+static std::chrono::steady_clock::time_point s_tLastCheck;
+static uint32_t s_nStoreQuarter = 0;
+
+static std::string Label(uint32_t nPlayerId)
+{
+    auto *pServer = Globals::AppManager()->m_pServerExoApp;
+
+    if (auto *pPlayer = pServer->GetClientObjectByPlayerId(nPlayerId))
+        return GetNuiPlayerLabel(pPlayer);
+
+    if (auto *pInfo = pServer->GetNetLayer()->GetPlayerInfo(nPlayerId))
+        return "(" + std::string(pInfo->m_sPlayerName.CStr()) + ")";
+
+    return "(unknown)";
+}
+
+static uint32_t FramesWaiting(const CNetLayerWindow *pWindow)
+{
+    return (uint32_t)std::max(0, pWindow->m_lQueueOutgoingHiFrames.num) +
+           (uint32_t)std::max(0, pWindow->m_lQueueOutgoingLoFrames.num);
+}
+
+static void Check(CNetLayer *pNetLayer)
+{
+    const auto &settings = GetSettings();
+    const auto now = std::chrono::steady_clock::now();
+
+    if (now - s_tLastCheck < std::chrono::seconds(1))
+        return;
+    s_tLastCheck = now;
+
+    auto *pInternal = reinterpret_cast<uint8_t*>(pNetLayer->m_pcNetLayerInternal);
+    if (!pInternal)
+        return;
+
+    auto *pStore = *reinterpret_cast<FrameStore**>(pInternal + FRAME_STORE_OFFSET);
+    auto *pWindows = reinterpret_cast<CNetLayerWindow*>(pInternal + WINDOWS_OFFSET);
+    const uint32_t nHeld = pStore ? pStore->m_nFramesUsed : 0;
+
+    struct Drop { uint32_t nWindow; std::string sWhy; };
+    std::vector<Drop> drops;
+    uint32_t nBiggestWindow = NUM_WINDOWS;
+    uint32_t nBiggestWaiting = 0;
+
+    for (uint32_t i = 0; i < NUM_WINDOWS; i++)
+    {
+        CNetLayerWindow *pWindow = &pWindows[i];
+        Watch &watch = s_aWatch[i];
+
+        if (!pWindow->m_bWindowInUse)
+        {
+            watch.bTracking = false;
+            continue;
+        }
+
+        const uint32_t nWaiting = FramesWaiting(pWindow);
+
+        // A fresh connection in the slot, or one with nothing in flight, or
+        // one whose acknowledgement has moved, is not stalled.
+        if (!watch.bTracking || watch.nConnectionId != pWindow->m_nConnectionId ||
+            pWindow->m_nNumBuffered == 0 || watch.nAckExpected != pWindow->m_nAckExpected)
+        {
+            watch.bTracking = true;
+            watch.nConnectionId = pWindow->m_nConnectionId;
+            watch.nAckExpected = pWindow->m_nAckExpected;
+            watch.tProgress = now;
+        }
+
+        const auto nStalled = std::chrono::duration_cast<std::chrono::seconds>(now - watch.tProgress).count();
+
+        if (nStalled >= settings.nStallSeconds)
+            drops.push_back({i, "no acknowledgement for " + std::to_string(nStalled) + " s"});
+        else if (nWaiting >= settings.nQueueLimit)
+            drops.push_back({i, std::to_string(nWaiting) + " frames waiting to go"});
+
+        if (nWaiting > nBiggestWaiting)
+        {
+            nBiggestWaiting = nWaiting;
+            nBiggestWindow = i;
+        }
+    }
+
+    if (drops.empty() && nHeld >= settings.nStoreLimit && nBiggestWaiting >= STORE_DROP_MINIMUM)
+        drops.push_back({nBiggestWindow, "frame store " + std::to_string(nHeld) + " of " +
+            std::to_string(FRAME_STORE_CAPACITY) + " full, most of it waiting for this client"});
+
+    const uint32_t nQuarter = nHeld * 4 / FRAME_STORE_CAPACITY;
+    if (nQuarter > s_nStoreQuarter)
+    {
+        if (nBiggestWindow < NUM_WINDOWS)
+            LOG_WARNING("Stuck client guard: network frame store holds %u of %u frames; most waiting: %u for %s (window %u)",
+                nHeld, FRAME_STORE_CAPACITY, nBiggestWaiting, Label(pWindows[nBiggestWindow].m_nPlayerId).c_str(), nBiggestWindow);
+        else
+            LOG_WARNING("Stuck client guard: network frame store holds %u of %u frames, none of them waiting to go",
+                nHeld, FRAME_STORE_CAPACITY);
+    }
+    else if (nQuarter < s_nStoreQuarter)
+    {
+        LOG_INFO("Stuck client guard: network frame store back down to %u of %u frames", nHeld, FRAME_STORE_CAPACITY);
+    }
+    s_nStoreQuarter = nQuarter;
+
+    // After the walk, as a disconnect shuts its window down.
+    for (const auto &drop : drops)
+    {
+        CNetLayerWindow *pWindow = &pWindows[drop.nWindow];
+        if (!pWindow->m_bWindowInUse)
+            continue;
+
+        const uint32_t nPlayerId = pWindow->m_nPlayerId;
+        LOG_WARNING("Stuck client guard: disconnecting %s (player %u, window %u): %s; acknowledged up to %u of %u sent, %u frames waiting, frame store %u of %u",
+            Label(nPlayerId).c_str(), nPlayerId, drop.nWindow, drop.sWhy.c_str(),
+            pWindow->m_nAckExpected, pWindow->m_nNextFrameToSend, FramesWaiting(pWindow), nHeld, FRAME_STORE_CAPACITY);
+
+        pNetLayer->DisconnectPlayer(nPlayerId, DISCONNECT_STRREF, true, "");
+        s_aWatch[drop.nWindow].bTracking = false;
+
+        if (pWindow->m_bWindowInUse)
+            LOG_WARNING("Stuck client guard: window %u still in use after the disconnect", drop.nWindow);
+    }
+}
+
+}
+
+// ---------------------------------------------------------------------------
+// UDP receive buffer
+// ---------------------------------------------------------------------------
+//
+// The engine makes its one UDP socket (CExoNetInternal::InitializeUDP: socket,
+// bind, SO_BROADCAST) and never sizes its receive buffer, so the kernel gives
+// it net.core.rmem_default, 212,992 bytes. Every client's frames land in it
+// and wait there until the main loop's next netlayer pass reads them, so a
+// frame that runs long lets it fill, and the kernel then drops whatever
+// arrives. Production, 2026-11-22, with 70 players in one area: the socket
+// dropped 550 datagrams in the 14 minutes after a restart and over 1,500 in
+// 25, in bursts of 50 to 75, and its queue was seen at 148,800 bytes during
+// one (`/proc/<pid>/net/udp`'s drops column, `ss -uam`'s skmem). Sends were
+// fine: SndbufErrors stayed 0.
+//
+// A dropped datagram is a frame of a player's input, or an acknowledgement,
+// and the netlayer gets it back only when the other side notices a gap and
+// asks for it again, or when its 3.5 s resend timer runs out
+// (CNetLayerWindow::FrameTimeout, m_nPacketTimeout 0xdac). Three of those
+// timeouts in a row also halve that player's window (CutOutgoingBufferSize,
+// down to 4 frames in flight), and a window doubles back only after 100
+// clean acknowledgements.
+//
+// So the socket is given NWNX_RISENHOLM_UDP_RECEIVE_BUFFER bytes, 2 MiB by
+// default, once it exists, and again should it ever be made anew. The kernel
+// caps the request at net.core.rmem_max (4 MiB inside production's container)
+// and reports back twice what it kept, for its own bookkeeping. 0 leaves the
+// kernel's default alone. A bigger buffer is no cure by itself: the engine
+// takes in only so many datagrams a pass (see UDP drain), and under a steady
+// overload any size fills, so a large one only makes every player's input
+// wait longer before the same drops. With the drain emptying it each pass, it
+// has only to hold what arrives during one long frame.
+namespace UdpBuffer
+{
+
+// CNetLayerInternal +0x58 holds its CExoNet (ProcessReceivedFrames hands it
+// to CExoNet::EndIncomingMessageProcessing), CExoNet +8 its CExoNetInternal
+// (every CExoNet wrapper passes that on), and CExoNetInternal +0x60 the UDP
+// socket and +0x64 its port (InitializeUDP, whose assert names m_nUdpSocket).
+// None of the three is in NWNXLib. Read from the 8193.37-17 decompile, and
+// checked on production 2026-11-22: the chain gave fd 9 and port 5121, the
+// socket /proc lists as bound to 5121.
+static constexpr size_t EXONET_OFFSET          = 0x58;
+static constexpr size_t EXONET_INTERNAL_OFFSET = 0x8;
+static constexpr size_t UDP_SOCKET_OFFSET      = 0x60;
+static constexpr size_t UDP_PORT_OFFSET        = 0x64;
+
+static int GetRequestedSize()
+{
+    static const int s_nSize = []()
+    {
+        // At most 256 MiB, so twice it still fits an int.
+        int nSize = std::clamp(Config::Get<int>("UDP_RECEIVE_BUFFER", 2 * 1024 * 1024), 0, 256 * 1024 * 1024);
+        if (nSize)
+            LOG_INFO("UDP receive buffer: %d bytes asked for", nSize);
+        else
+            LOG_INFO("UDP receive buffer: left at the kernel's default");
+        return nSize;
+    }();
+
+    return s_nSize;
+}
+
+static int s_nSizedSocket = -1;
+
+static void Apply(CNetLayer *pNetLayer)
+{
+    const int nSize = GetRequestedSize();
+    if (nSize == 0)
+        return;
+
+    auto *pInternal = reinterpret_cast<uint8_t*>(pNetLayer->m_pcNetLayerInternal);
+    if (!pInternal)
+        return;
+
+    auto *pExoNet = *reinterpret_cast<uint8_t**>(pInternal + EXONET_OFFSET);
+    if (!pExoNet)
+        return;
+
+    auto *pExoNetInternal = *reinterpret_cast<uint8_t**>(pExoNet + EXONET_INTERNAL_OFFSET);
+    if (!pExoNetInternal)
+        return;
+
+    const int nSocket = *reinterpret_cast<int32_t*>(pExoNetInternal + UDP_SOCKET_OFFSET);
+    if (nSocket < 0 || nSocket == s_nSizedSocket)
+        return;
+
+    // Once per socket, whatever the outcome, so a refusal is logged once.
+    s_nSizedSocket = nSocket;
+    const uint32_t nPort = *reinterpret_cast<uint32_t*>(pExoNetInternal + UDP_PORT_OFFSET);
+
+    int nBefore = 0;
+    socklen_t nLength = sizeof(nBefore);
+    getsockopt(nSocket, SOL_SOCKET, SO_RCVBUF, &nBefore, &nLength);
+
+    if (setsockopt(nSocket, SOL_SOCKET, SO_RCVBUF, &nSize, sizeof(nSize)) != 0)
+    {
+        LOG_WARNING("UDP receive buffer: setting %d bytes on port %u failed: %s", nSize, nPort, strerror(errno));
+        return;
+    }
+
+    int nAfter = 0;
+    nLength = sizeof(nAfter);
+    getsockopt(nSocket, SOL_SOCKET, SO_RCVBUF, &nAfter, &nLength);
+
+    // A set keeps min(asked, rmem_max) and reports it doubled; the default
+    // (nBefore) is reported as it is. Both are logged as the kernel gives them.
+    if (nAfter < 2 * (int64_t)nSize)
+        LOG_WARNING("UDP receive buffer: port %u is %d (asked for %d, doubled %d; was %d): net.core.rmem_max caps it",
+            nPort, nAfter, nSize, nSize * 2, nBefore);
+    else
+        LOG_INFO("UDP receive buffer: port %u is %d (asked for %d; was %d)", nPort, nAfter, nSize, nBefore);
+}
+
+}
+
+// ---------------------------------------------------------------------------
+// UDP drain
+// ---------------------------------------------------------------------------
+//
+// The server takes in at most 16 datagrams per main-loop pass. Its receive
+// thread (CExoNetInternal::UdpReceiveThread) recvfrom()s into a pool of 16
+// buffers (CExoNetInternal +0x80, 0x10018 bytes each) and queues each one
+// filled; the main thread's netlayer pass (CNetLayerInternal::
+// ProcessReceivedFrames -> StartIncomingMessageProcessing ->
+// PumpUdpMessageQueue) takes up to 16 off that queue in one bulk dequeue,
+// hands each to UdpMessageArrived (address lookup, decryption, then
+// StoreMessage into ExoNet's own frame store at +0x48), and gives the buffers
+// back through a semaphore. Between two passes the thread can fill 16 and
+// then waits; everything else waits in the kernel's socket buffer, and is
+// dropped when that is full. So intake is 16 times the tick rate: ample at
+// 300 passes a second, short at 70 with 70 players fighting, who sent
+// 900-1,500 datagrams a second (production, 2026-11-22). Sampled over 30 s,
+// 100-430 a second were dropped, the socket queue sat at 140-195 KB of its
+// 212,992, the semaphore read -1 (the thread waiting for a buffer) in 400
+// samples of 400, and ExoNet's store had never held more than 16 frames.
+// Each dropped datagram is input or an acknowledgement, recovered only when
+// the other side asks again or a 3.5 s resend timer runs out, and three such
+// timeouts halve that player's window (see UDP receive buffer).
+//
+// So, just before the engine's own pass starts, the pump is run again for as
+// long as the socket has datagrams waiting and the pass's budget lasts
+// (NWNX_RISENHOLM_UDP_DRAIN_BUDGET microseconds, default 2000): wait until
+// the receive thread has refilled the pool (the semaphore at +0x100460 is 0
+// or less, every free buffer taken), pump, and again. What a pump takes in is
+// stored as it always is and read by the same pass that follows, so nothing
+// runs at a new point in the frame; the engine's own pump, in
+// StartIncomingMessageProcessing, then takes the last of it. Never while a
+// pass is walking the store (+0x50 set), which this cannot be called inside
+// anyway. A summary is logged each minute that the drain took anything in.
+// On unless NWNX_RISENHOLM_UDP_DRAIN=n.
+namespace UdpDrain
+{
+
+// CExoNetInternal fields, from the 8193.37-17 decompile and disassembly:
+// +0x48 ExoNet's frame store (CExoNetExtendableBuffer; frames held at +8),
+// +0x50 set from StartIncomingMessageProcessing to EndIncomingMessageProcessing,
+// +0x60 the UDP socket (InitializeUDP), +0x100460 the receive pool's
+// semaphore (moodycamel LightweightSemaphore: the count, an int64, first;
+// PumpUdpMessageQueue adds one per buffer given back and posts if it was
+// below 0, the receive thread takes one per buffer and waits below 1).
+// Read on production 2026-11-22: fd 9 (the socket bound to 5121), flag 0
+// between passes, the semaphore at -1, the store separate from the netlayer's.
+static constexpr size_t STORE_OFFSET      = 0x48;
+static constexpr size_t PROCESSING_OFFSET = 0x50;
+static constexpr size_t UDP_SOCKET_OFFSET = 0x60;
+static constexpr size_t SEMAPHORE_OFFSET  = 0x100460;
+static constexpr size_t STORE_HELD_OFFSET = 0x8;
+
+// How long the receive thread may leave the free-buffer count unchanged, with
+// the socket not empty, before a pass stops waiting on it.
+static constexpr std::chrono::microseconds STALL(200);
+
+struct Settings
+{
+    bool bOn;
+    std::chrono::microseconds budget;
+};
+
+static const Settings &GetSettings()
+{
+    static const Settings s_settings = []() -> Settings
+    {
+        Settings s;
+        s.bOn = Config::Get<bool>("UDP_DRAIN", true);
+        s.budget = std::chrono::microseconds(std::clamp(Config::Get<int>("UDP_DRAIN_BUDGET", 2000), 100, 20000));
+        LOG_INFO("UDP drain: %s (budget %lld us a pass)", s.bOn ? "on" : "off", (long long)s.budget.count());
+        return s;
+    }();
+
+    return s_settings;
+}
+
+using PumpFn = void (*)(void *);
+static PumpFn s_pPump = nullptr;
+
+// Over the current minute, for the log.
+static uint64_t s_nPumps = 0;
+static uint64_t s_nFrames = 0;
+static uint64_t s_nPasses = 0;
+static uint32_t s_nMostInPass = 0;
+static uint64_t s_nBudgetHits = 0;
+static uint64_t s_nStalls = 0;
+static std::chrono::steady_clock::time_point s_tReport;
+
+static bool SocketHasData(int nSocket)
+{
+    // For UDP, the size of the next datagram waiting, or 0 for none.
+    int nNext = 0;
+    return ioctl(nSocket, FIONREAD, &nNext) == 0 && nNext > 0;
+}
+
+static void Report(std::chrono::steady_clock::time_point now)
+{
+    if (s_tReport.time_since_epoch().count() == 0)
+        s_tReport = now;
+
+    if (now - s_tReport < std::chrono::seconds(60))
+        return;
+
+    if (s_nPumps)
+        LOG_INFO("UDP drain: last %lld s, %llu frames stored by %llu extra pumps in %llu passes (most in one pass %u), budget reached %llu times, receive thread stalled %llu times",
+            (long long)std::chrono::duration_cast<std::chrono::seconds>(now - s_tReport).count(),
+            (unsigned long long)s_nFrames, (unsigned long long)s_nPumps, (unsigned long long)s_nPasses,
+            s_nMostInPass, (unsigned long long)s_nBudgetHits, (unsigned long long)s_nStalls);
+
+    s_tReport = now;
+    s_nPumps = s_nFrames = s_nPasses = s_nBudgetHits = s_nStalls = 0;
+    s_nMostInPass = 0;
+}
+
+static void Drain(uint8_t *pExoNetInternal)
+{
+    const auto &settings = GetSettings();
+    const auto tStart = std::chrono::steady_clock::now();
+    Report(tStart);
+
+    if (*reinterpret_cast<int32_t*>(pExoNetInternal + PROCESSING_OFFSET) != 0)
+        return;
+
+    const int nSocket = *reinterpret_cast<int32_t*>(pExoNetInternal + UDP_SOCKET_OFFSET);
+    auto *pCount = *reinterpret_cast<std::atomic<int64_t>**>(pExoNetInternal + SEMAPHORE_OFFSET);
+    auto *pStore = *reinterpret_cast<uint8_t**>(pExoNetInternal + STORE_OFFSET);
+    if (nSocket < 0 || !pCount || !pStore)
+        return;
+
+    const auto tEnd = tStart + settings.budget;
+    uint32_t nPumps = 0;
+    uint32_t nFrames = 0;
+
+    while (SocketHasData(nSocket))
+    {
+        // Let the receive thread refill the pool first, so each pump takes a
+        // full 16. It takes the buffers as fast as datagrams are there; if the
+        // socket runs dry first, the engine's own pump takes what it has. If
+        // the count stops falling with the socket still not empty, what waits
+        // there is something the thread discards without taking a buffer (it
+        // queues only the engine's own packet types, B C I M R r), or the
+        // thread is not getting the CPU: take what there is and stop for this
+        // pass, rather than spin out the budget.
+        bool bOutOfTime = false;
+        bool bStalled = false;
+        int64_t nFree = pCount->load(std::memory_order_acquire);
+        auto tChanged = std::chrono::steady_clock::now();
+        for (uint32_t nSpin = 0; nFree > 0; nSpin++)
+        {
+            if ((nSpin & 31) == 31)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                if (!SocketHasData(nSocket))
+                    break;
+                if (now >= tEnd)
+                {
+                    bOutOfTime = true;
+                    break;
+                }
+                if (now - tChanged >= STALL)
+                {
+                    bStalled = true;
+                    break;
+                }
+                sched_yield();
+            }
+            else
+            {
+                __builtin_ia32_pause();
+            }
+
+            const int64_t nNow = pCount->load(std::memory_order_acquire);
+            if (nNow != nFree)
+            {
+                nFree = nNow;
+                tChanged = std::chrono::steady_clock::now();
+            }
+        }
+
+        if (bOutOfTime)
+        {
+            s_nBudgetHits++;
+            break;
+        }
+
+        const uint32_t nHeldBefore = *reinterpret_cast<uint32_t*>(pStore + STORE_HELD_OFFSET);
+        s_pPump(pExoNetInternal);
+        const uint32_t nHeldAfter = *reinterpret_cast<uint32_t*>(pStore + STORE_HELD_OFFSET);
+
+        nPumps++;
+        if (nHeldAfter > nHeldBefore)
+            nFrames += nHeldAfter - nHeldBefore;
+
+        if (bStalled)
+        {
+            s_nStalls++;
+            break;
+        }
+
+        if (std::chrono::steady_clock::now() >= tEnd)
+        {
+            if (SocketHasData(nSocket))
+                s_nBudgetHits++;
+            break;
+        }
+    }
+
+    if (nPumps)
+    {
+        s_nPumps += nPumps;
+        s_nFrames += nFrames;
+        s_nPasses++;
+        s_nMostInPass = std::max(s_nMostInPass, nFrames);
+    }
+}
+
+}
+
+static Hooks::Hook s_UdpDrainHook = []() -> Hooks::Hook
+{
+    if (!UdpDrain::GetSettings().bOn)
+        return nullptr;
+
+    void *pStart = dlsym(RTLD_DEFAULT, "_ZN15CExoNetInternal30StartIncomingMessageProcessingEv");
+    UdpDrain::s_pPump = reinterpret_cast<UdpDrain::PumpFn>(dlsym(RTLD_DEFAULT, "_ZN15CExoNetInternal19PumpUdpMessageQueueEv"));
+
+    if (!pStart || !UdpDrain::s_pPump)
+    {
+        LOG_ERROR("UDP drain: CExoNetInternal symbols not found; the drain is off");
+        return nullptr;
+    }
+
+    return Hooks::HookFunction(pStart,
+        (void*)+[](uint8_t *pExoNetInternal) -> int32_t
+        {
+            UdpDrain::Drain(pExoNetInternal);
+            return s_UdpDrainHook->CallOriginal<int32_t>(pExoNetInternal);
+        }, Hooks::Order::Early);
+}();
+
+static Hooks::Hook s_NetGuardHook = Hooks::HookFunction(&CNetLayer::UpdateStatusLoop,
+    +[](CNetLayer *pNetLayer, uint32_t nApplicationType) -> BOOL
+    {
+        BOOL bRet = s_NetGuardHook->CallOriginal<BOOL>(pNetLayer, nApplicationType);
+
+        if (nApplicationType != NetGuard::APPLICATION_SERVER)
+            return bRet;
+
+        UdpBuffer::Apply(pNetLayer);
+
+        if (NetGuard::GetSettings().bOn)
+            NetGuard::Check(pNetLayer);
+
+        return bRet;
+    }, Hooks::Order::Late);

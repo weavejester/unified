@@ -250,6 +250,32 @@ Perception is checked within the larger of the two distances, measured eye to ey
 height eats into it. Measured on the dev server 2026-11-18: a medium archer on the City Gates
 wall, 13m up, saw nothing more than 14m out along the ground.
 
+### SetDriveMirror / GetDriveMirror
+
+`NWNX_Risenholm_SetDriveMirror(oDriver, oMirror)` gives `oMirror` every drive `oDriver` is given
+from a player's drive message, with the same arguments, in the same frame; `OBJECT_INVALID` stops
+it. `GetDriveMirror` reads it back. It is for one creature carrying another: copied from its
+carrier on a timer, the carried creature is always a little behind, and other clients draw it
+jumping rather than walking.
+
+A player moving by W A S D Q E is moved on their own client at once, and the client tells the
+server in a drive message (position, area, facing, a path counter, the key flags), when the keys
+change and otherwise about every half second. `CNWSMessage::HandlePlayerToServerInputDriveControl`
+clears the creature's actions and calls `CNWSCreature::AddDriveAction`, and `AIActionDrive` then
+moves it each AI update from the key flags. The plugin hooks both: inside the handler, an
+`AddDriveAction` on a creature with a mirror is repeated on the mirror after `ClearAllActions`.
+`AIActionDrive` calls `AddDriveAction` itself as it goes, and those are not mirrored. The drive
+code reads only the creature, its area, and its walk and run rates, so an NPC is driven as a PC
+is. Only a mirror in the driver's area is driven, and collisions are the caller's to turn off.
+
+Letting go of the keys sends `AbortDriveControl`, which ends the drive at the head of the
+creature's queue by zeroing its steps left, and the plugin does the same to the mirror's. Without
+that, the mirror drove on for about a metre after its driver stopped.
+
+Read from the 8193.37 disassembly, 2026-11-23 and 24. Seen in game 2026-11-24 with two players:
+the drift watchers saw between a carrier and the carried creature, copied on a timer, was mostly
+gone.
+
 ### SetObjectUpdateMessageLimit
 
 `NWNX_Risenholm_SetObjectUpdateMessageLimit(nLimit)` sets the most bytes of game object updates the
@@ -263,6 +289,24 @@ handover's hide of the old sheet landed without its show of the new one, leaving
 for a frame (2026-10-06). The limit caps one message only, so raising it sends nothing more in
 total. `pw_mod_load.nss` sets it at module load, as it does the damage bonus limit; the loading
 limit is left alone.
+
+## Set2DACacheSize
+
+`NWNX_Risenholm_Set2DACacheSize(nUser, nEngine)` sets how many 2DAs the server keeps parsed and
+returns the previous limit for scripts. `CTwoDimArrays` keeps two most-recently-used lists: one
+for `Get2DAString` (`m_nUser2daCacheSize`, 10) and one for the engine's own lookups
+(`m_n2daCacheSize`, 11: item property builders, level-up, spell levels, item visual effects).
+A 2DA dropped from its list is parsed from its file again the next time it is asked for. On dev
+(2026-11-22) a script's eleventh distinct 2DA dropped the first: `visualeffects.2da` (33,502
+rows) then took 30 to 48 ms to read where it had taken 1 to 6 microseconds, `progfx.2da` 30 ms,
+and `spells.2da` 17 to 30 ms. GEARMOD reads the first two for every piece it draws.
+
+`settings.tml`'s `server.tweaks.2da-user-cache-size` and `2da-engine-cache-size` do not help.
+The constructor sets 10 and 11, and the settings' callbacks store only the low byte of the value
+(`mov %dl`) and run only when a value changes, so dev, with both at 1000, still dropped at ten.
+Both limits are one byte, so 1 to 255; 0 or less leaves one as it is. A smaller limit takes
+effect a 2DA at a time, since `Update2DACache` drops one tail per insert. `pw_mod_load.nss` sets
+both to 255 at module load.
 
 ### UseItemInstant
 
@@ -313,6 +357,72 @@ days from September; caught with perf on 2026-11-15). The hook hides each such a
 walk for the call, by its action id, and puts it back afterwards; the cast carries on as it would
 have. Each one is logged as a warning with the creature, its target, and its action queue. On
 unless `NWNX_RISENHOLM_SAFE_CLEAR_HOSTILE=n`.
+
+### Stuck client guard
+
+Not an export: a hook on `CNetLayer::UpdateStatusLoop`, after the engine's own netlayer upkeep. The
+engine (8193.37) keeps every window's frames in one store of 16,384 frames, lets a client have any
+number waiting to go to it, and times a client out only for sending nothing for 60 s, which any
+frame it sends resets, acknowledged or not. A client that stopped acknowledging but kept sending
+therefore had its frames pile up until the store was full, and from then on the server dropped
+every frame any player sent: all input stopped, players timed out, and rejoins never got past
+"Joined as Player", with nothing in either log (production, 2026-11-21: one client held 16,128
+frames after two hours; read from the live process). Once a second, a client is disconnected,
+exactly as the engine's timeout does it (`DisconnectPlayer` with strref 5838, so the player leaves
+as from a timeout), when:
+
+- frames are in flight to it and it has acknowledged none for `NWNX_RISENHOLM_NET_GUARD_STALL`
+  seconds (default 120);
+- it has `NWNX_RISENHOLM_NET_GUARD_QUEUE` frames or more waiting to go (default 4096);
+- or, failing both, the store is `NWNX_RISENHOLM_NET_GUARD_STORE` percent full (default 75): the
+  client with the most frames waiting, if that is 256 or more.
+
+Each disconnect is a warning naming the player and why, and so is the store passing each quarter
+of its size. For scale, production with 8 players over 5 minutes peaked at 77 frames waiting for
+one client, a 2.8 s wait for an acknowledgement, and 458 frames in the store, and a client entering
+the game on dev had 134 frames waiting, so keep the queue limit far above that. All three rules were
+tested on dev through a UDP relay that holds the server's frames back while passing the client's,
+and replays the client's last frame once it goes quiet, which also keeps the engine's timeout from
+ever firing, as on production. On unless `NWNX_RISENHOLM_NET_GUARD=n`.
+
+### UDP receive buffer
+
+Not an export: done from the same `CNetLayer::UpdateStatusLoop` hook as the stuck client guard,
+once the server's UDP socket exists, and again if it is ever made anew. The engine (8193.37) never
+sizes that socket's receive buffer, so it gets the kernel's `net.core.rmem_default`, 212,992 bytes.
+Every client's frames wait there for the main loop's next netlayer pass, so a long frame lets it
+fill and the kernel drops what arrives after. With 70 players in one area, production dropped 550
+datagrams in the 14 minutes after a restart, in bursts of 50 to 75 (2026-11-22; the `drops` column
+of `/proc/<pid>/net/udp`). Each one is a player's input or acknowledgement, and the netlayer gets
+it back only when the other side asks for it again or its 3.5 s resend timer runs out; three such
+timeouts in a row also halve that player's window. The socket is given
+`NWNX_RISENHOLM_UDP_RECEIVE_BUFFER` bytes (default 2097152, at most 256 MiB; 0 leaves the kernel's
+default). The kernel caps it at `net.core.rmem_max`, which is 4 MiB inside production's container,
+and reports back twice what it kept. The result is logged at startup; a warning means
+`rmem_max` capped it. A bigger buffer is no cure by itself: the engine takes in only so many
+datagrams a pass (see UDP drain), and under a steady overload any size fills, so a large one only
+makes input wait longer before the same drops. With the drain emptying it each pass, it has only
+to hold what arrives during one long frame.
+
+### UDP drain
+
+Not an export: a hook on `CExoNetInternal::StartIncomingMessageProcessing`, found by its exported
+symbol. The engine (8193.37) takes in at most 16 datagrams per main-loop pass: its receive thread
+reads into a pool of 16 buffers and waits for the main thread's netlayer pass to give them back,
+and that pass takes at most 16 (`PumpUdpMessageQueue`, one bulk dequeue). Anything more waits in
+the kernel's socket buffer and is dropped when that is full, so intake is 16 times the tick rate.
+Production, 2026-11-22, with 70 players fighting at about 70 passes a second: 900-1,500
+datagrams a second arrived, 100-430 a second were dropped, the receive thread was waiting for a
+buffer in every sample, and the engine's own store had never held more than 16 frames. Every
+dropped datagram is a player's input or acknowledgement (see UDP receive buffer).
+
+Before the engine's own pass starts, the hook runs the pump again for as long as the socket has
+datagrams waiting and the pass's budget lasts (`NWNX_RISENHOLM_UDP_DRAIN_BUDGET` microseconds,
+default 2000, 100 to 20000), each time once the receive thread has refilled the pool. What it takes
+in is stored as usual and read by the same pass, so nothing runs at a new point in the frame. A
+summary is logged each minute the drain took anything in: frames stored (junk the engine discards
+is pumped but not counted), extra pumps, passes, the most in one pass, and how often the budget ran
+out with datagrams still waiting. On unless `NWNX_RISENHOLM_UDP_DRAIN=n`.
 
 ### Unpossess refusal guard
 
