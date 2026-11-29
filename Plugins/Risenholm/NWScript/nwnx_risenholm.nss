@@ -447,6 +447,19 @@ json NWNX_Risenholm_GetLevelHistory(object oCreature);
 /// @return The number of levels restored, or -1 if refused.
 int NWNX_Risenholm_RestoreLevelHistory(object oCreature, json jHistory, int nXP);
 
+/// @brief Replace the spells oCreature's level nLevel records as picked and as given up there.
+/// @note Changes the level's record only, the "known" and "unknown" of GetLevelHistory: a
+/// level-down takes the picked spells out of the spellbook and puts the given-up ones back, and
+/// the .bic saves both with the level. The spellbook itself is changed with
+/// NWNX_Creature_AddKnownSpell and RemoveKnownSpell. Refuses, changing nothing, if any list is
+/// malformed.
+/// @param oCreature The creature.
+/// @param nLevel The character level, 1 for the first.
+/// @param jKnown Ten arrays of spell ids picked, for spell levels 0 to 9.
+/// @param jUnknown Ten arrays of spell ids given up, for spell levels 0 to 9.
+/// @return TRUE if the record was replaced.
+int NWNX_Risenholm_SetLevelKnownSpells(object oCreature, int nLevel, json jKnown, json jUnknown);
+
 /// @brief The body of the request the RPC listener is running this script for.
 /// @note The plugin's listener (NWNX_RISENHOLM_RPC_PORT) runs pw_rpc_<name> for
 /// a request to /rpc/<name>, with the module as OBJECT_SELF, at the top of the
@@ -956,6 +969,16 @@ int NWNX_Risenholm_RestoreLevelHistory(object oCreature, json jHistory, int nXP)
     NWNXPushJson(jHistory);
     NWNXPushObject(oCreature);
     NWNXCall(NWNX_Risenholm, "RestoreLevelHistory");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_SetLevelKnownSpells(object oCreature, int nLevel, json jKnown, json jUnknown)
+{
+    NWNXPushJson(jUnknown);
+    NWNXPushJson(jKnown);
+    NWNXPushInt(nLevel);
+    NWNXPushObject(oCreature);
+    NWNXCall(NWNX_Risenholm, "SetLevelKnownSpells");
     return NWNXPopInt();
 }
 

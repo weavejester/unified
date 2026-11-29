@@ -8193,6 +8193,101 @@ NWNX_EXPORT ArgumentStack RestoreLevelHistory(ArgumentStack&& args)
     return nApplied;
 }
 
+// Replaces the spells one level records as picked and as given up there (its
+// m_pAddedKnownSpellList and m_pRemovedKnownSpellList, the "known" and
+// "unknown" of GetLevelHistory), for a level whose spells were changed
+// afterwards: /debug respell (pw_inc_respell.nss) records a re-pick on the
+// class's latest level, as the engine records a level-up's spell swap. The
+// spellbook itself is left alone; NWNX_Creature_AddKnownSpell and
+// RemoveKnownSpell change that. LevelDown takes the picked spells out of the
+// level's class's spellbook and puts the given-up ones back, and the .bic
+// saves both with the level (SaveClassInfo's KnownList and KnownRemoveList),
+// so a record left as it was had a delevel give and take the wrong spells.
+//
+// jKnown and jUnknown are ten arrays of spell ids each, spell levels 0 to 9.
+// All are checked before any is written, so a malformed one changes nothing.
+// LevelDown counts each list in a byte, hence 255 at most.
+namespace
+{
+
+bool SpellListsFromJson(const json &jLists, std::vector<std::vector<uint32_t>> &lists)
+{
+    if (!jLists.is_array() || jLists.size() != 10)
+        return false;
+
+    lists.assign(10, {});
+
+    for (int32_t nSpellLevel = 0; nSpellLevel < 10; nSpellLevel++)
+    {
+        const auto &jSpells = jLists.at(nSpellLevel);
+
+        if (!jSpells.is_array() || jSpells.size() > 255)
+            return false;
+
+        for (const auto &jSpell : jSpells)
+        {
+            const int32_t nSpellId = jSpell.get<int32_t>();
+            if (nSpellId < 0)
+                return false;
+
+            lists[nSpellLevel].push_back(static_cast<uint32_t>(nSpellId));
+        }
+    }
+
+    return true;
+}
+
+}
+
+NWNX_EXPORT ArgumentStack SetLevelKnownSpells(ArgumentStack&& args)
+{
+    auto *pCreature = Utils::PopCreature(args);
+    const auto nLevel = args.extract<int32_t>();
+    const auto known = args.extract<JsonEngineStructure>();
+    const auto unknown = args.extract<JsonEngineStructure>();
+
+    if (!pCreature)
+        return 0;
+
+    auto *pStats = pCreature->m_pStats;
+
+    if (nLevel < 1 || nLevel > pStats->m_lstLevelStats.num)
+        return 0;
+
+    auto *pLevelStats = pStats->m_lstLevelStats.element[nLevel - 1];
+    if (!pLevelStats)
+        return 0;
+
+    std::vector<std::vector<uint32_t>> added, removed;
+
+    try
+    {
+        if (!SpellListsFromJson(known.m_shared->m_json, added) ||
+            !SpellListsFromJson(unknown.m_shared->m_json, removed))
+            return 0;
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR("SetLevelKnownSpells: malformed spell lists for %x: %s", pCreature->m_idSelf, e.what());
+        return 0;
+    }
+
+    for (int32_t nSpellLevel = 0; nSpellLevel < 10; nSpellLevel++)
+    {
+        auto &addedList = pLevelStats->m_pAddedKnownSpellList[nSpellLevel];
+        addedList.num = 0;
+        for (const uint32_t nSpellId : added[nSpellLevel])
+            addedList.Add(nSpellId);
+
+        auto &removedList = pLevelStats->m_pRemovedKnownSpellList[nSpellLevel];
+        removedList.num = 0;
+        for (const uint32_t nSpellId : removed[nSpellLevel])
+            removedList.Add(nSpellId);
+    }
+
+    return 1;
+}
+
 
 
 // ---------------------------------------------------------------------------

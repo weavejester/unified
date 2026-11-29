@@ -825,6 +825,22 @@ their next update. 0 removes it. It is held per object id and not saved. The mod
 (`pw_inc_mood`) give each mood a block of rows with strrefs of its own, filled in per player with
 `NWNX_Player_SetTlkOverride`.
 
+### SetLevelKnownSpells
+
+Each level a character has taken keeps a record (`CNWLevelStats`) of the spells picked at it and
+the spells given up at it (a level-up's spell swap), `m_pAddedKnownSpellList` and
+`m_pRemovedKnownSpellList` per spell level, which `NWNX_Risenholm_GetLevelHistory` returns as each
+level's `known` and `unknown`. `CNWSCreatureStats::LevelDown` takes the picked spells out of the
+spellbook and puts the given-up ones back, and `SaveClassInfo` writes both to the `.bic` as the
+level's `KnownList`s and `KnownRemoveList`s. So a spellbook changed with
+`NWNX_Creature_AddKnownSpell` and `RemoveKnownSpell` alone leaves a record that no longer adds up to
+it, and a later delevel gives and takes the wrong spells. `NWNX_Risenholm_SetLevelKnownSpells(
+oCreature, nLevel, jKnown, jUnknown)` replaces both of level `nLevel`'s lists (1 for the first), each
+ten arrays of spell ids, and leaves the spellbook alone. Every list is checked before any is
+written: anything malformed returns FALSE and changes nothing. The module's `/debug respell`
+(`pw_inc_respell.nss`) uses it to record a re-pick on the class's latest level, as the engine
+records a level-up's swap.
+
 ### Text bubble overrides per viewer
 
 `SetObjectTextBubbleOverride` puts text into an object's mouse-over and TAB bubble (in place of it,
