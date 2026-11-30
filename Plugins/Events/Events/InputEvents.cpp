@@ -69,9 +69,9 @@ int32_t HandlePlayerToServerInputWalkToWaypointHook(CNWSMessage *pMessage, CNWSP
 {
     int32_t retVal;
 
-    // The engine reads the area, x, y, z, the client path's BYTE, then "run to point" as
-    // the first of two BOOLs (then a BYTE and an object, not needed here).
-    std::string oidArea, posX, posY, posZ, runToPoint;
+    // The engine reads the area, x, y, z, the client path's BYTE, "run to point" as the
+    // first of two BOOLs, the move mode's BYTE, then the object that was clicked.
+    std::string oidArea, posX, posY, posZ, runToPoint, oidObject;
     uint8_t clientPath;
     {
         Utils::MessagePeek peek(pMessage);
@@ -81,6 +81,9 @@ int32_t HandlePlayerToServerInputWalkToWaypointHook(CNWSMessage *pMessage, CNWSP
         posZ = std::to_string(pMessage->ReadFLOAT());
         clientPath = pMessage->ReadBYTE();
         runToPoint = std::to_string((bool)pMessage->ReadBOOL());
+        pMessage->ReadBOOL();
+        pMessage->ReadBYTE();
+        oidObject = Utils::ObjectIDToString(pMessage->ReadOBJECTIDServer() & 0x7FFFFFFF);
     }
 
     auto PushAndSignal = [&](const std::string& ev) -> bool {
@@ -89,6 +92,7 @@ int32_t HandlePlayerToServerInputWalkToWaypointHook(CNWSMessage *pMessage, CNWSP
         PushEventData("POS_Y", posY);
         PushEventData("POS_Z", posZ);
         PushEventData("RUN_TO_POINT", runToPoint);
+        PushEventData("OBJECT", oidObject);
 
         return SignalEvent(ev, pPlayer->m_oidNWSObject);
     };

@@ -16,8 +16,9 @@
 | `NWNX_RISENHOLM_STACK_ITEM_ABILITIES` | true/false | Makes every ability bonus on one item count, and every ability penalty. The engine counts only the largest of an item's effects on each ability, so +5 and +1 Strength on one item gave +5; with this on it gives +6. Spell effects keep the stock rule (only the largest of each spell's counts), and the totals are still capped by `SetAbilityBonusLimit` and `SetAbilityPenaltyLimit`. Replaces the Ability branch of `CNWSCreature::GetTotalEffectBonus`; every other bonus type is untouched. |
 | `NWNX_RISENHOLM_LOG_NUI` | true/false | Logs every NUI window the server sends a client (`NUI create:`) and every group layout it replaces (`NUI layout:`), with the character, account, window id, token, and calling script. A window with malformed JSON fails only on the client, as an error box reading `json.exception.type_error...`, and the server logs nothing, so these lines are the way to tell which window a player hit. Hooks `CNWSMessage::SendServerToPlayerNui_Create` and `_SetLayout` by symbol. |
 | `NWNX_RISENHOLM_KEEP_ROUND_ON_RETARGET` | true/false | A creature whose attack action is cleared mid-round keeps the round's unfired attacks and makes them, on schedule, against whatever it attacks next in that round. See "A change of target keeps the combat round" below. |
-| `NWNX_RISENHOLM_CAST_CUTS_ROUND` | 0/1/2 | A player's spell cast during an attack round starts at once instead of waiting for the round to end. 0 (default) off; 1 the rest of the attack round is forgiven; 2 the rest is added to the spell round. See "A spell cast in an attack round starts at once" below. |
+| `NWNX_RISENHOLM_CAST_CUTS_ROUND` | 0/1/2 | A player's spell cast or item use during an attack round starts at once instead of waiting for the round to end. 0 (default) off; 1 the rest of the attack round is forgiven; 2 the rest is added to the spell round. See "A spell cast or item use in an attack round starts at once" below. |
 | `NWNX_RISENHOLM_CAST_CUTS_ROUND_NPCS` | true/false | Gives NPCs the same. Default off. |
+| `NWNX_RISENHOLM_CAST_LOSES_SIGHT` | true/false | Default true. A cast stops when its target hides from the caster at any point before the spell is let go, or goes to the target's `CAST_DECOY`. See "A cast stops when its target hides" below. |
 | `NWNX_RISENHOLM_LOG_EFFECT_LOSS` | true/false | Default true. Logs `EFFECT_LOSS` lines when a player character loses its summon effect, has 12 or more timed or permanent effects removed within 2 s net of those applied (so recasts do not count), or has its summon unsummoned, each with the script that asked (a queued `RemoveEffect` is traced back to its caller) and a native backtrace; and when a queued removal event reads a different effect id than the one the script asked to remove (the effect was freed and its memory reused). At most 60 lines a minute. Hooks `CServerAIMaster::AddEventDeltaTime` and `OnEffectRemoved`, `CNWSCreature::EventHandler` and `UnsummonMyself`. |
 | `NWNX_RISENHOLM_LOG_COMBAT_ROUND` | true/false | Logs every combat round start and end, each attack group as it fires, and each schedule kept and restored, with a millisecond clock (`Combat round [ms] <creature>: ...`). For measuring; every creature in combat logs, so leave it off on a live server. |
 | `NWNX_RISENHOLM_RPC_PORT` | integer | Port for the RPC listener (see below). Unset or 0 (default): no listener. |
@@ -36,6 +37,9 @@ Each switch is logged at plugin load. Measured together on the dev module (2026-
 | `DISABLE_COMBAT_SHUFFLE` | int | Creature | 1 = Disable Combat Shuffle |
 | `LOADOUT_DORMANT` | int | Item | 1 = Dormant: none of its properties reach its wearer (see below) |
 | `NO_BUDGE` | int | Creature | No longer read: the budge is off for every creature (see below) |
+| `CAST_DECOY` | object | Creature | A hostile spell at this creature goes to the decoy named when it hides from the caster (see "A cast stops when its target hides") |
+| `CAST_DECOY_FROM`, `CAST_DECOY_TARGET` | object | Creature | Set by the plugin on a caster whose cast went to a decoy, for `pw_cast_decoy`: the old target and the decoy |
+| `QUICKENED_USE` | int | Item | 1 = the item's uses go two to a round, as a Quickened spell (see "Quickened item uses"). Read when each use's action starts; the module sets or clears it for every use |
 
 ### Dormant equipment
 
@@ -103,6 +107,26 @@ item plot for any call that uses a charges-per-use property. Read from the disas
 reproduced on the dev server with an NPC: an instant cast queued in front of a ring use, at a
 target destroyed before it ran, cast the ring twice and destroyed it without the hook, and once,
 ring kept, with it.
+
+### Quickened item uses
+
+An item whose `QUICKENED_USE` local is set when its use starts is used two to a six-second round, as
+a Quickened spell is. The module sets or clears the local for each use from its
+`NWNX_ON_USE_ITEM_BEFORE` handler, which every use goes through (the client's, `ActionUseItem*`,
+and an NPC's talent all call `CNWSCreature::UseItem`). The plugin leaves it in place, since
+several uses queued at once are all marked before the first starts.
+
+`CNWSCreature::AIActionItemCastSpell` times a use by the item's base item alone (8193.37
+disassembly): a potion casts at 0.75 s in a 3 s spell round (`FAST_SPELLCAST_ROUND`); a scroll
+reads until 2.5 s and runs a 6 s round; anything else casts at 0.5 s in a 6 s round. Haste is
+never read. The spell round is what paces uses, since the wait queued before the next use holds
+through it. A marked use gets the 3 s round, and a scroll reads until 1 s instead, so that its
+action is exactly a Quickened spell's (1 s plus the spell's `CastTime`). The read is cut by
+starting the action's clock 1.5 s early, so every step of the use comes that much sooner and
+nothing else in the use changes; the round is started at the fast length plus the cut and its
+pause shortened by the cut, since the engine sizes both from the uncut action. A first call that
+finds a round already running starts none, as the engine does. Hooks
+`CNWSCreature::AIActionItemCastSpell` and `CNWSCombatRound::StartCombatRoundCast`.
 
 ### CreateAfterimage
 
@@ -180,6 +204,24 @@ this for everyone aboard straight after each leg, so every leg leaves at once. I
 update message to each of those players per call, and restarts the player's own update cycle from
 that moment.
 
+### SetUpdateTrace
+
+`NWNX_Risenholm_SetUpdateTrace(oObject, bOn)` logs, at INFO, an `UPDATETRACE` line for every game
+object update the server writes for `oObject`, to any player, until it is turned off or the server
+stops. A debug tool, for anything that looks wrong on screen while the server's state is right. Each
+line gives the time to the microsecond (objects written into one message share it to the
+millisecond), the player and object, the update flags, the bytes the object took and the message's
+size against `m_nGameObjectUpdateMessageLimit`, the walk that player's cache held before the write
+(path number, walk-to point, animation), and the object's animation, waypoint count, client path
+number, and position now. It is a few lines in the `WriteGameObjUpdate_UpdateObject` hook, and
+costs one empty-set test per update while nothing is traced.
+
+It found why a `/ride` rider trailed its carrier on the carrier's screen alone (2026-11-26): both
+walks went out in one message, to every player, at every click, so the carrier's own client was
+walking it ahead of the server. It also showed that a walking creature's update carries only its
+walk-to point, not a path: a client walks the creature there itself, and nothing more is sent until
+the walk changes.
+
 ### GetAnimationReplace
 
 `NWNX_Risenholm_GetAnimationReplace(oObject, sOld)` returns the name `oObject`'s animation `sOld`
@@ -250,31 +292,33 @@ Perception is checked within the larger of the two distances, measured eye to ey
 height eats into it. Measured on the dev server 2026-11-18: a medium archer on the City Gates
 wall, 13m up, saw nothing more than 14m out along the ground.
 
-### SetDriveMirror / GetDriveMirror
+### Factions locked against attacks
 
-`NWNX_Risenholm_SetDriveMirror(oDriver, oMirror)` gives `oMirror` every drive `oDriver` is given
-from a player's drive message, with the same arguments, in the same frame; `OBJECT_INVALID` stops
-it. `GetDriveMirror` reads it back. It is for one creature carrying another: copied from its
-carrier on a timer, the carried creature is always a little behind, and other clients draw it
-jumping rather than walking.
+`NWNX_Risenholm_SetFactionReputationLocked(nFactionId, bLocked)` locks an NPC faction (the id
+`NWNX_Creature_GetFaction` gives) against attacks, and `GetFactionReputationLocked(nFactionId)`
+reads it back. An attack, a harmful spell, or a kill aimed at a member of a locked faction, by
+anyone the member does not already count an enemy (reputation over 10, personal reputation
+included), then changes no reputation at all. Kept until the server stops.
 
-A player moving by W A S D Q E is moved on their own client at once, and the client tells the
-server in a drive message (position, area, facing, a path counter, the key flags), when the keys
-change and otherwise about every half second. `CNWSMessage::HandlePlayerToServerInputDriveControl`
-clears the creature's actions and calls `CNWSCreature::AddDriveAction`, and `AIActionDrive` then
-moves it each AI update from the key flags. The plugin hooks both: inside the handler, an
-`AddDriveAction` on a creature with a mirror is repeated on the mirror after `ClearAllActions`.
-`AIActionDrive` calls `AddDriveAction` itself as it goes, and those are not mirrored. The drive
-code reads only the creature, its area, and its walk and run rates, so an NPC is driven as a PC
-is. Only a mirror in the driver's area is driven, and collisions are the caller's to turn off.
+It is a hook on `CServerAIMaster::AdjustTargetAndWitnessReputations`, which is everything the
+engine does to reputation when one creature hurts another, called with a row of `repadjust.2da`
+(0 Attack from `ResolveAttack` and a harmful spell cast at, 2 Kill from `OnApplyDeath`, 3 Help). Read
+from the 8193.37 disassembly: the victim takes a personal dislike to the attacker for 180 s
+(`PERSONALREP`, -100); so does every creature within the visible distance that sees both and is of
+the victim's faction or likes it at 90 or more (`WITFRIB`, -100); and when the victim's faction is
+global (`FactionGlobal` in `repute.fac`), the attacker's standing with that whole faction drops by
+`FACTIONREP` (-5), and by `WITFRIA` (-100) more if such a witness saw it. For a player character
+that is `CNWSCreature::AdjustReputation` on the player's own array, which nothing decays or resets;
+for an NPC attacker it is `CFactionManager::SetNPCFactionReputation`, which
+`NWNX_ON_SET_NPC_FACTION_REPUTATION_BEFORE` can veto. A locked victim that does not count its
+attacker an enemy skips the function whole. An enemy's attack runs it as stock.
 
-Letting go of the keys sends `AbortDriveControl`, which ends the drive at the head of the
-creature's queue by zeroing its steps left, and the plugin does the same to the mirror's. Without
-that, the mirror drove on for about a metre after its driver stopped.
-
-Read from the 8193.37 disassembly, 2026-11-23 and 24. Seen in game 2026-11-24 with two players:
-the drift watchers saw between a carrier and the carried creature, copied on a timer, was mostly
-gone.
+Scripts answering the attack are not covered: the stock `DetermineCombatRound(oAttacker)` fights
+whoever it is handed, and the stock answer to the `NW_ATTACK_MY_TARGET` shout is
+`AdjustReputation(attacker, listener, -100)` from script. Risenholm guards those in
+`pw_inc_factlock.nss`. Seen on the dev server 2026-11-26 with a Merchant attacking a Commoner: locked,
+the victim's and a watching Commoner's reputation of the attacker stayed at 50 and neither moved;
+unlocked, both fell to 0, the victim fled, and the witness attacked.
 
 ### SetObjectUpdateMessageLimit
 
@@ -357,6 +401,35 @@ days from September; caught with perf on 2026-11-15). The hook hides each such a
 walk for the call, by its action id, and puts it back afterwards; the cast carries on as it would
 have. Each one is logged as a warning with the creature, its target, and its action queue. On
 unless `NWNX_RISENHOLM_SAFE_CLEAR_HOSTILE=n`.
+
+### A cast stops when its target hides
+
+Not an export: hooks on `CNWSCreature::AIActionCastSpell` and `ClearAction`, and a step at the
+start of the hostile action clearing guard above. The engine drops a cast at a creature that turns
+invisible to its caster, or that the caster fails to spot as it hides in plain sight, but only while
+the conjure runs. From the end of the conjure until the spell is let go, 500 ms later, the cast
+cannot be cleared, and the spell still lands on a target that has vanished. A Shadow Step goes off
+500 ms after it is pressed, so one pressed in answer to a spell's telegraph often fell in that gap.
+
+With this, a cast at another creature stops at any point before the spell is let go if the caster
+saw the target during the cast and now does not, because the target is in stealth mode, is
+invisible to the caster, or the caster is blind. It stops as the engine's own line of sight failure
+stops one, with the same feedback message (21). The slot is kept if the conjure had not run, and
+spent if it had. A target that only walked out of perception range, or behind a wall, is left
+alone, as are casts begun at a creature the caster could not see, instant casts, and item casts.
+
+A hostile spell (spells.2da `HostileSetting`) at a creature whose `CAST_DECOY` local object is a
+living creature in the caster's area goes to that decoy instead of stopping, in the conjure as
+well. The plugin then runs `pw_cast_decoy` on the caster at the top of the next frame, with
+`CAST_DECOY_FROM` and `CAST_DECOY_TARGET` set, so the module can move what it had tied to the old
+target. Each stop and each move to a decoy is logged (`Cast lost sight:`).
+
+Measured on dev (2026-11-26, a cheat Magic Missile with a 1,500 ms conjure at a commoner): made
+invisible or hidden 0.6 s in, the cast was dropped before and after; 1.7 s in, the missiles landed
+before and the cast stops now; 2.3 s in, after the release, they land as before. With a decoy, a
+Magic Missile or a Fireball hidden from at 0.6 s or 1.7 s went to the decoy, and a Cure stopped.
+A target moved 20 m away, out of perception range, was hit as before. On unless
+`NWNX_RISENHOLM_CAST_LOSES_SIGHT=n`.
 
 ### Stuck client guard
 
@@ -676,12 +749,15 @@ attack landed at the normal 1.8 s spacing and none were lost. Hooks `CNWSCreatur
 `AIActionAttackObject`, `CNWSCombatRound::StartCombatRound`, `StartCombatRoundCast`,
 `EndCombatRound`, and the round's destructor.
 
-### A spell cast in an attack round starts at once
+### A spell cast or item use in an attack round starts at once
 
 A spell is queued behind a wait that holds while a round is running, so a creature that casts part
 way through an attack round stands still until that round runs out, up to six seconds, before it
 starts. The cast then runs a spell round of its own, 6 seconds, or 3 for a Quickened spell
-(`FAST_SPELLCAST_ROUND`), and the same wait makes the next spell wait for that round to end.
+(`FAST_SPELLCAST_ROUND`), and the same wait makes the next spell wait for that round to end. An
+item use (anything but a potion, which queues a plain one-second wait instead) is queued behind the
+same wait and starts the same kind of round: 6 seconds, or 3 for a quickened use (see "Quickened
+item uses").
 
 With `NWNX_RISENHOLM_CAST_CUTS_ROUND` the wait ends an attack round at once for a player's
 character (and possessed familiar), letting any swing already under way finish first. A spell
@@ -701,8 +777,9 @@ a fresh attack round. What the spell round does with it is the switch's value:
 Measured on dev (2026-10-16, a cast queued 0.3 s into an attack round): stock started the spell
 2.85 s later and attacked again 8.86 s later; mode 2 started it 0.28 s later and attacked again
 8.82 s later; mode 1 started it 0.5 s later (after the swing in progress) and attacked again 6.0 s
-after the spell. Item casts (potions, wands) queue the same wait but start no spell round, and
-are left alone. Hooks `CNWSCreature::AIActionWaitForEndOfRound` and `AIActionCastSpell`.
+after the spell. Item uses have had the same since 2026-11-26; this section said until then that
+they start no spell round, which was wrong. Hooks `CNWSCreature::AIActionWaitForEndOfRound`,
+`AIActionCastSpell`, and `AIActionItemCastSpell`.
 
 ### A split stack keeps its local variables
 

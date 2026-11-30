@@ -53,6 +53,7 @@
 #include "API/CLastUpdateObject.hpp"
 #include "API/C2DA.hpp"
 #include "API/CNWLevelStats.hpp"
+#include "API/CWorldTimer.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -67,6 +68,8 @@
 #include "API/CResRef.hpp"
 #include "API/CNWVisibilityNode.hpp"
 #include "API/CLoopingVisualEffect.hpp"
+#include "API/CNWSpell.hpp"
+#include "API/CNWSpellArray.hpp"
 #include <atomic>
 #include <future>
 #include <thread>
@@ -1062,171 +1065,6 @@ NWNX_EXPORT ArgumentStack GetPerceptionRange(ArgumentStack&& args)
 {
     auto *pCreature = Utils::AsNWSCreature(Utils::GetGameObject(args.extract<ObjectID>()));
     return pCreature ? (int32_t)pCreature->m_nPerceptionRange : -1;
-}
-
-// ---------------------------------------------------------------------------
-// Drive mirrors
-// ---------------------------------------------------------------------------
-//
-// A player moving by W A S D Q E is moved on their own client at once, and
-// the client tells the server in a drive message: X and Y, the area, the
-// facing, a path counter, and the key flags. It sends one when the keys
-// change and otherwise about every half second (CClientExoAppInternal::
-// UpdateDriveMode). The server's CNWSMessage::HandlePlayerToServerInputDriveControl
-// checks the area and that the creature is commandable, clears combat mode
-// (unless combat modes are sticky), special attacks, and every action, and
-// calls AddDriveAction(0xFFFF, position, facing, counter, flags, 2). From then
-// on CNWSCreature::AIActionDrive moves the creature each AI update from the
-// key flags, through DriveUpdateLocation, until the next message. Read from
-// the 8193.37 disassembly, 2026-11-23.
-//
-// A mirror is a creature given every drive its driver is given, the same
-// arguments in the same frame, after ClearAllActions as the driver has. Both
-// are then moved by the same server code from the same messages, so other
-// players see them move together. It is for one creature carrying another
-// (the module's /debug carry mirror): a creature whose position a script
-// copies from its carrier on a timer is always a little behind, and is drawn
-// by other clients as jumping rather than walking.
-//
-// Only drives from a message are mirrored. AIActionDrive calls AddDriveAction
-// itself as it goes, and the driver's own calls must not reach the mirror a
-// second time, so the handler marks the stretch in which its call is made.
-// The drive code does not need a player (it reads the creature, its area, and
-// its walk and run rates), so an NPC mirror is driven as a PC is. The mirror
-// is not ghosted or made commandable here: the caller sees to collisions.
-//
-// Mirrors are kept by object id and checked as they are used. Ids are not
-// reused within a server run, so a destroyed driver's entry is only dead
-// weight, and a destroyed mirror's is dropped the next time it is reached.
-static std::unordered_map<ObjectID, ObjectID> s_DriveMirrors;
-static int s_nDriveFromMessage = 0;
-
-static Hooks::Hook s_DriveMessageHook = Hooks::HookFunction(&CNWSMessage::HandlePlayerToServerInputDriveControl,
-    +[](CNWSMessage *pThis, CNWSPlayer *pPlayer) -> BOOL
-    {
-        s_nDriveFromMessage++;
-        auto bRet = s_DriveMessageHook->CallOriginal<BOOL>(pThis, pPlayer);
-        s_nDriveFromMessage--;
-        return bRet;
-    }, Hooks::Order::Late);
-
-static Hooks::Hook s_AddDriveActionHook = Hooks::HookFunction(&CNWSCreature::AddDriveAction,
-    +[](CNWSCreature *pThis, uint16_t nGroupId, const Vector &vPathStart, int32_t nBearing,
-        int32_t nClientPathNumber, int32_t nDriveFlags, int32_t nNumWayPoints) -> BOOL
-    {
-        // The types are spelled out: CallOriginal takes its arguments by
-        // value, so left to deduce them it passes the Vector itself, in float
-        // registers, where the original wants its address, and every argument
-        // after it lands one register out. That crashed the server on the
-        // first drive message (2026-11-24).
-        auto bRet = s_AddDriveActionHook->CallOriginal<BOOL, CNWSCreature*, uint16_t, const Vector&,
-            int32_t, int32_t, int32_t, int32_t>(pThis, nGroupId, vPathStart, nBearing,
-            nClientPathNumber, nDriveFlags, nNumWayPoints);
-
-        if (!s_nDriveFromMessage || s_DriveMirrors.empty())
-            return bRet;
-
-        auto it = s_DriveMirrors.find(pThis->m_idSelf);
-        if (it == s_DriveMirrors.end())
-            return bRet;
-
-        auto *pMirror = Utils::AsNWSCreature(Utils::GetGameObject(it->second));
-
-        if (!pMirror)
-        {
-            s_DriveMirrors.erase(it);
-            return bRet;
-        }
-
-        // Not across areas: the driver's area was checked against the
-        // message, and the mirror's must be the same for the drive to mean
-        // anything.
-        if (pMirror->GetArea() != pThis->GetArea())
-            return bRet;
-
-        // A mirror's own AddDriveAction is not a message's, so this does not
-        // come round again even if the mirror has a mirror of its own.
-        s_nDriveFromMessage--;
-        pMirror->ClearAllActions();
-        pMirror->AddDriveAction(nGroupId, vPathStart, nBearing, nClientPathNumber, nDriveFlags, nNumWayPoints);
-        s_nDriveFromMessage++;
-
-        return bRet;
-    }, Hooks::Order::Late);
-
-// Letting go of the keys sends a message of its own, AbortDriveControl, and a
-// mirror must stop with it: without this it drove on for about a metre after
-// its driver stopped (seen in game 2026-11-24). The handler does not clear the
-// drive. If the creature is commandable and the head of its queue is a drive
-// (action 0x33), it zeroes that node's sixth parameter, the steps left
-// (m_pParameter[5], node offset 0x60), so AIActionDrive ends it on its next
-// update instead of adding a further step. A mirror's drive is ended the same
-// way. Read from the 8193.37 disassembly, 2026-11-24.
-static constexpr uint32_t DRIVE_ACTION_ID = 0x33;
-
-static Hooks::Hook s_AbortDriveMessageHook = Hooks::HookFunction(&CNWSMessage::HandlePlayerToServerInputAbortDriveControl,
-    +[](CNWSMessage *pThis, CNWSPlayer *pPlayer) -> BOOL
-    {
-        auto bRet = s_AbortDriveMessageHook->CallOriginal<BOOL>(pThis, pPlayer);
-
-        if (s_DriveMirrors.empty() || !pPlayer)
-            return bRet;
-
-        auto *pDriver = Utils::AsNWSCreature(pPlayer->GetGameObject());
-        if (!pDriver)
-            return bRet;
-
-        auto it = s_DriveMirrors.find(pDriver->m_idSelf);
-        if (it == s_DriveMirrors.end())
-            return bRet;
-
-        auto *pMirror = Utils::AsNWSCreature(Utils::GetGameObject(it->second));
-        if (!pMirror)
-            return bRet;
-
-        auto *pNode = pMirror->m_lQueuedActions.GetHead();
-        if (pNode && pNode->m_nActionId == DRIVE_ACTION_ID)
-            pNode->m_pParameter[5] = 0;
-
-        return bRet;
-    }, Hooks::Order::Late);
-
-// Give oMirror every drive oDriver is given from a player's drive message, or
-// stop with oMirror OBJECT_INVALID (which works for a driver no longer in the
-// world too). A driver has one mirror at most; nothing stops one creature
-// mirroring two drivers, so the caller keeps the pairs straight. Returns FALSE
-// if oDriver is no creature, or oMirror is neither a creature nor
-// OBJECT_INVALID, or is oDriver.
-NWNX_EXPORT ArgumentStack SetDriveMirror(ArgumentStack&& args)
-{
-    const auto oidDriver = args.extract<ObjectID>();
-    const auto oidMirror = args.extract<ObjectID>();
-
-    // Taken off by id alone, so a driver that has logged out can be cleared:
-    // a player keeps its id when it reconnects within a server run, and would
-    // otherwise come back still mirrored.
-    if (oidMirror == Constants::OBJECT_INVALID)
-    {
-        s_DriveMirrors.erase(oidDriver);
-        return 1;
-    }
-
-    if (!Utils::AsNWSCreature(Utils::GetGameObject(oidDriver)))
-        return 0;
-
-    if (oidMirror == oidDriver || !Utils::AsNWSCreature(Utils::GetGameObject(oidMirror)))
-        return 0;
-
-    s_DriveMirrors[oidDriver] = oidMirror;
-    return 1;
-}
-
-// The creature oDriver's drives are mirrored to, or OBJECT_INVALID.
-NWNX_EXPORT ArgumentStack GetDriveMirror(ArgumentStack&& args)
-{
-    const auto oidDriver = args.extract<ObjectID>();
-    auto it = s_DriveMirrors.find(oidDriver);
-    return it == s_DriveMirrors.end() ? Constants::OBJECT_INVALID : it->second;
 }
 
 NWNX_EXPORT ArgumentStack GetAnimationReplace(ArgumentStack&& args)
@@ -2974,6 +2812,89 @@ static Hooks::Hook s_AddActionHook = Hooks::HookFunction(&CNWSObject::AddAction,
         }
     }, Hooks::Order::Late);
 
+// ---------------------------------------------------------------------------
+// Factions locked against attacks
+// ---------------------------------------------------------------------------
+//
+// CServerAIMaster::AdjustTargetAndWitnessReputations is everything the engine
+// does to reputation when one creature hurts another. It is called with a row
+// of repadjust.2da: 0 Attack (from ResolveAttack, and from CNWSCreature::
+// EventHandler for a harmful spell cast at), 2 Kill (CNWSEffectListHandler::
+// OnApplyDeath), and 3 Help (a harmless spell, all zeros). Read from the
+// 8193.37 disassembly at 0x5f57a0, 2026-11-26, it does three things, with the
+// stock table's numbers:
+//
+//  - the victim takes a personal dislike to the attacker, PERSONALREP (-100),
+//    for 180 s;
+//  - every creature within the visible distance that sees both, and is of the
+//    victim's faction or likes it (90 and up), does the same, WITFRIB (-100);
+//  - if the victim's faction is global (FactionGlobal, set on every faction in
+//    our repute.fac), the attacker's standing with that whole faction drops by
+//    FACTIONREP, -5, and by WITFRIA as well, -100, if any such witness saw it.
+//    That is CNWSCreature::AdjustReputation on the attacker, which for a player
+//    character is its own array (m_pReputation), kept in the TURD and never
+//    decayed or reset by anything. For an NPC attacker it is CFactionManager::
+//    SetNPCFactionReputation, which the module already vetoes through NWNX
+//    Events (pw_mod_factrep), and that veto is all that ever covered.
+//
+// So a spell that clipped one villager in front of another took a player's
+// Commoner standing from 50 to 0, and every Commoner in the module came after
+// them until a DM reset it.
+//
+// For a victim whose faction is locked here, and who does not already count its
+// attacker an enemy (standing over 10, personal dislike included), the whole
+// function is skipped: no dislike, no witnesses, no change to any faction. An
+// enemy's attack runs it as before, so invaders and monsters are treated as
+// they always were. The scripts that answer an attack (pw_opa_default,
+// pw_osp_default, and pw_odm_default) ask GetFactionReputationLocked and stand
+// down too.
+static std::unordered_set<int32_t> s_ReputationLockedFactions;
+
+static_assert(offsetof(CNWSCreatureStats, m_nFactionId) == 0xc4);
+static Hooks::Hook s_AdjustTargetAndWitnessReputationsHook = Hooks::HookFunction(
+    &CServerAIMaster::AdjustTargetAndWitnessReputations,
+    +[](CServerAIMaster *thisPtr, ObjectID oidTarget, ObjectID oidSource, int32_t nActionType) -> void
+    {
+        if (!s_ReputationLockedFactions.empty())
+        {
+            auto *pServer = Globals::AppManager()->m_pServerExoApp;
+            auto *pTarget = pServer->GetCreatureByGameObjectID(oidTarget);
+            auto *pSource = pServer->GetCreatureByGameObjectID(oidSource);
+
+            // GetCreatureReputation on the SOURCE is how the target sees it:
+            // a player's array holds how each faction sees the player, and a
+            // personal dislike is kept on the one disliked, which is why the
+            // engine adds the victim's to the attacker. An associate is seen
+            // as its master is.
+            if (pTarget && pSource && pTarget->m_pStats &&
+                s_ReputationLockedFactions.count(pTarget->m_pStats->m_nFactionId) &&
+                pSource->GetCreatureReputation(oidTarget, pTarget->m_pStats->m_nFactionId) > 10)
+            {
+                return;
+            }
+        }
+
+        s_AdjustTargetAndWitnessReputationsHook->CallOriginal<void>(thisPtr, oidTarget, oidSource, nActionType);
+    }, Hooks::Order::Early);
+
+NWNX_EXPORT ArgumentStack SetFactionReputationLocked(ArgumentStack&& args)
+{
+    const auto nFactionId = args.extract<int32_t>();
+    const auto bLocked    = args.extract<int32_t>();
+
+    if (bLocked)
+        s_ReputationLockedFactions.insert(nFactionId);
+    else
+        s_ReputationLockedFactions.erase(nFactionId);
+
+    return {};
+}
+
+NWNX_EXPORT ArgumentStack GetFactionReputationLocked(ArgumentStack&& args)
+{
+    return (int32_t)s_ReputationLockedFactions.count(args.extract<int32_t>());
+}
+
 // CNWSCreature::SetPVPPlayerLikesMe only MUTATES an entry it already finds in
 // m_pPVPList -- it never inserts one -- and GetPVPPlayerLikesMe returns TRUE
 // ("likes me") on a miss. The only caller of AddToPVPList in the whole binary is
@@ -4280,14 +4201,89 @@ static void WriteCloakReattach(CNWSMessage *pMessage, CNWSPlayer *pPlayer, CNWSC
     pMessage->UpdateLastUpdateObjectAppearance(pCreature, pLUO, APPEARANCE_ITEMS);
 }
 
+// Update tracing (SetUpdateTrace): a debug log line for every object update
+// written for a traced object, to any player. Built to find why a /ride rider
+// is drawn trailing its carrier on every client while the server has the two
+// on one spot (2026-11-26). A client walks a moving creature along the
+// waypoints its update carries and ignores the server's position until the
+// walk ends (nwmain's CNWCCreature::WalkUpdateLocation), so a rider whose new
+// path reaches a client a cycle after the carrier's would keep the offset to
+// the end of the walk. Each line gives the time, the player and object, the
+// update flags, the bytes the object took and the message size after it
+// against the message limit, the walk the player's cache held before the
+// write (path number, walk-to point, animation: the caller brings the cache
+// up to date after the write, not the write itself), and the object's own
+// animation and path now (waypoint count and client path number). Lines for
+// objects written into one message share a time to the millisecond.
+static std::unordered_set<ObjectID> s_UpdateTrace;
+
+NWNX_EXPORT ArgumentStack SetUpdateTrace(ArgumentStack&& args)
+{
+    auto oid = args.extract<ObjectID>();
+    auto bOn = args.extract<int32_t>();
+
+    if (bOn) s_UpdateTrace.insert(oid);
+    else     s_UpdateTrace.erase(oid);
+
+    return {};
+}
+
+static void TraceUpdate(CNWSMessage *pMessage, CNWSPlayer *pPlayer, CNWSObject *pObject, CLastUpdateObject *pLUO,
+    uint32_t nObjectUpdatesRequired, uint32_t nSizeBefore, uint8_t nPathBefore, Vector vWalkToBefore, int32_t nAnimBefore)
+{
+    auto nMicros = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    uint32_t nSizeAfter = pMessage->PeekAtWriteMessageSize();
+    int32_t nLimit = Globals::AppManager()->m_pServerExoApp->m_pcExoAppInternal->m_nGameObjectUpdateMessageLimit;
+
+    int32_t nWayPoints = -1, nClientPath = -1;
+    if (auto *pCreature = Utils::AsNWSCreature(pObject))
+    {
+        if (auto *pPath = pCreature->m_pcPathfindInformation)
+        {
+            nWayPoints = pPath->m_nWayPoints;
+            nClientPath = pPath->m_nClientPathNumber;
+        }
+    }
+
+    LOG_INFO("UPDATETRACE t=%lld.%03lld player=%d obj=%x flags=%08x bytes=%u msg=%u/%d"
+        " cached path=%u walkto=(%.2f,%.2f) anim=%d | now anim=%d waypoints=%d clientpath=%d pos=(%.2f,%.2f)",
+        (long long)(nMicros / 1000), (long long)(nMicros % 1000), pPlayer->m_nPlayerID, pObject->m_idSelf,
+        nObjectUpdatesRequired, nSizeAfter - nSizeBefore, nSizeAfter, nLimit,
+        nPathBefore, vWalkToBefore.x, vWalkToBefore.y, nAnimBefore,
+        pObject->m_nAnimation, nWayPoints, nClientPath,
+        pObject->m_vPosition.x, pObject->m_vPosition.y);
+}
+
 static Hooks::Hook s_WriteGameObjUpdate_UpdateObjectHook = Hooks::HookFunction(&CNWSMessage::WriteGameObjUpdate_UpdateObject,
     +[](CNWSMessage *pThis, CNWSPlayer *pPlayer, CNWSObject *pObject, CLastUpdateObject *pLUO,
         uint32_t nObjectUpdatesRequired, uint32_t nObjectAppearanceUpdatesRequired) -> void
     {
         bool bCloakSwap = IsCloakSwap(Utils::AsNWSCreature(pObject), pLUO, nObjectAppearanceUpdatesRequired);
 
+        // What the player's cache held going in, and the message size, for
+        // the trace.
+        bool bTrace = !s_UpdateTrace.empty() && s_UpdateTrace.count(pObject->m_idSelf);
+        uint32_t nSizeBefore = 0;
+        uint8_t nPathBefore = 0;
+        Vector vWalkToBefore = {0.0f, 0.0f, 0.0f};
+        int32_t nAnimBefore = -1;
+        if (bTrace)
+        {
+            nSizeBefore = pThis->PeekAtWriteMessageSize();
+            if (pLUO)
+            {
+                nPathBefore = pLUO->m_nPlayerPathNumber;
+                vWalkToBefore = pLUO->m_vWalkTo;
+                nAnimBefore = pLUO->m_nAnimation;
+            }
+        }
+
         s_WriteGameObjUpdate_UpdateObjectHook->CallOriginal<void>(pThis, pPlayer, pObject, pLUO,
             nObjectUpdatesRequired, nObjectAppearanceUpdatesRequired);
+
+        if (bTrace)
+            TraceUpdate(pThis, pPlayer, pObject, pLUO, nObjectUpdatesRequired, nSizeBefore, nPathBefore, vWalkToBefore, nAnimBefore);
 
         // Right behind the block carrying the swap (see "Shoulders put back").
         if (bCloakSwap)
@@ -4789,7 +4785,8 @@ static void RestoreKeptRoundAttacks(CNWSCreature *pCreature, CNWSObjectActionNod
     s_KeptRoundAttacks.erase(it);
 }
 
-// RISENHOLM MODIFICATION: a spell cast in an attack round starts at once.
+// RISENHOLM MODIFICATION: a spell cast or item use in an attack round starts
+// at once.
 //
 // AddCastSpellActions queues an action 16 (WAITFORENDOFROUND) ahead of the
 // CASTSPELL, and AIActionWaitForEndOfRound holds while a round is running
@@ -4829,8 +4826,15 @@ static void RestoreKeptRoundAttacks(CNWSCreature *pCreature, CNWSObjectActionNod
 //      stood before it. Nothing comes sooner than it did except the spell.
 // 0 (default) leaves the engine alone.
 //
-// Spells only: an item's cast (potions, wands) queues the same wait but
-// starts no spell round, and is left to wait as before.
+// Item uses get the same since 2026-11-26. AddItemCastSpellActions queues the
+// same wait ahead of the ITEMCASTSPELL (action 46) for every base item but a
+// potion, and AIActionItemCastSpell starts a spell round of its own when it
+// finds none: StartCombatRoundCast, 6 s, or FAST_SPELLCAST_ROUND for a potion
+// (8193.37 disassembly at 0x49a3f4 and 0x49ab27). So an item use waited out
+// an attack round, and its own round held the next wait, as a spell's does.
+// This comment and the README said until then that an item use "starts no
+// spell round", which was wrong. A potion queues a plain one-second
+// AIActionWait instead (action 30), and is not touched here.
 
 static int GetCastCutsRound()
 {
@@ -4850,6 +4854,7 @@ static int GetCastCutsRound()
 static const bool s_bCastCutsRoundLogged = (GetCastCutsRound(), true);
 
 static constexpr uint32_t ACTION_CASTSPELL = 15;
+static constexpr uint32_t ACTION_ITEMCASTSPELL = 46;
 static constexpr int32_t SCRIPT_SLOT_END_COMBAT_ROUND = 6;
 
 static_assert(offsetof(CNWSCreature, m_sScripts) + SCRIPT_SLOT_END_COMBAT_ROUND * sizeof(CExoString) == 0x398,
@@ -4922,13 +4927,16 @@ static Hooks::Hook s_CastCutsRoundWaitHook = Hooks::HookFunction(&CNWSCreature::
             return s_CastCutsRoundWaitHook->CallOriginal<uint32_t>(pCreature, pNode);
         }
 
-        // Only a wait that a spell is queued behind. RunActions takes the node
-        // it is running out of the queue for the call (seen in the queue as
-        // logged from here), so the action after it is the queue's head.
+        // Only a wait that a spell or an item use is queued behind. RunActions
+        // takes the node it is running out of the queue for the call (seen in
+        // the queue as logged from here), so the action after it is the
+        // queue's head.
         auto *pNext = pCreature->m_lQueuedActions.GetHead();
 
-        if (!pNext || pNext->m_nActionId != ACTION_CASTSPELL)
+        if (!pNext || (pNext->m_nActionId != ACTION_CASTSPELL && pNext->m_nActionId != ACTION_ITEMCASTSPELL))
             return s_CastCutsRoundWaitHook->CallOriginal<uint32_t>(pCreature, pNode);
+
+        const bool bItemUse = pNext->m_nActionId == ACTION_ITEMCASTSPELL;
 
         // Let a swing already under way finish first: the round is paused by
         // the creature itself for the length of its attack animation.
@@ -4951,39 +4959,193 @@ static Hooks::Hook s_CastCutsRoundWaitHook = Hooks::HookFunction(&CNWSCreature::
             s_CutRoundEnds[pRound] = CombatRoundLogClock() + nLeft;
 
         if (GetLogCombatRound())
-            LOG_INFO("Combat round [%lld] %x: attack round cut for a spell with %d ms left, %s",
-                     (long long)CombatRoundLogClock(), pCreature->m_idSelf, nLeft,
+            LOG_INFO("Combat round [%lld] %x: attack round cut for %s with %d ms left, %s",
+                     (long long)CombatRoundLogClock(), pCreature->m_idSelf,
+                     bItemUse ? "an item use" : "a spell", nLeft,
                      bAttacked ? "attacks made, so the rest is owed" : "no attacks made, nothing owed");
 
         return s_CastCutsRoundWaitHook->CallOriginal<uint32_t>(pCreature, pNode);
     }, Hooks::Order::Early);
 
+// Before a call of a cast action: whether a cut round is owed something by
+// the spell round this call may start.
+static bool GetWatchCutRound(CNWSCombatRound *pRound)
+{
+    return GetCastCutsRound() && pRound && !pRound->m_bRoundStarted &&
+           !s_CutRoundEnds.empty() && s_CutRoundEnds.count(pRound);
+}
+
+// After it: if the call started its spell round, settle what the cut round
+// left owing. pRound is the creature's own and outlives the call.
+static void SettleCutRound(CNWSCreature *pCreature, CNWSCombatRound *pRound, bool bWatch)
+{
+    if (!bWatch || !pRound->m_bRoundStarted || !pRound->m_bSpellCastRound)
+        return;
+
+    const int32_t nLeft = TakeCutRoundRemainder(pRound);
+
+    if (GetCastCutsRound() == 2 && nLeft > 0)
+        pRound->m_nRoundLength += nLeft;
+
+    if (GetLogCombatRound())
+        LOG_INFO("Combat round [%lld] %x: spell round started, %d ms of the cut round %s",
+                 (long long)CombatRoundLogClock(), pCreature->m_idSelf, nLeft,
+                 GetCastCutsRound() == 2 ? "added to it" : "forgiven");
+}
+
 static Hooks::Hook s_CastCutsRoundCastHook = Hooks::HookFunction(&CNWSCreature::AIActionCastSpell,
     +[](CNWSCreature *pCreature, CNWSObjectActionNode *pNode) -> uint32_t
     {
         auto *pRound = pCreature->m_pcCombatRound;
-        const bool bWatch = GetCastCutsRound() && pRound && !pRound->m_bRoundStarted &&
-                            !s_CutRoundEnds.empty() && s_CutRoundEnds.count(pRound);
+        const bool bWatch = GetWatchCutRound(pRound);
 
         auto retVal = s_CastCutsRoundCastHook->CallOriginal<uint32_t>(pCreature, pNode);
 
-        // The cast started its spell round in this call: settle what the cut
-        // round left owing. pRound is the creature's own and outlives the call.
-        if (bWatch && pRound->m_bRoundStarted && pRound->m_bSpellCastRound)
-        {
-            const int32_t nLeft = TakeCutRoundRemainder(pRound);
-
-            if (GetCastCutsRound() == 2 && nLeft > 0)
-                pRound->m_nRoundLength += nLeft;
-
-            if (GetLogCombatRound())
-                LOG_INFO("Combat round [%lld] %x: spell round started, %d ms of the cut round %s",
-                         (long long)CombatRoundLogClock(), pCreature->m_idSelf, nLeft,
-                         GetCastCutsRound() == 2 ? "added to it" : "forgiven");
-        }
-
+        SettleCutRound(pCreature, pRound, bWatch);
         return retVal;
     }, Hooks::Order::Early);
+
+// ---------------------------------------------------------------------------
+// Quickened item uses
+// ---------------------------------------------------------------------------
+//
+// RISENHOLM MODIFICATION: an item use the module marks is paced as a
+// Quickened spell is, two to a six-second round. First wanted for scrolls and
+// the Lorekeeper's Scroll of Secrets in the hands of a character with Scribe
+// Scroll (2026-11-26); which uses are marked is the module's business.
+//
+// CNWSCreature::AIActionItemCastSpell (0x499f60, 8193.37) times a use by its
+// item's BASE item alone, read from the disassembly:
+//   potion (49, 104)   cast at 750 ms, action 1500 ms, round FAST_SPELLCAST_ROUND (3 s)
+//   scroll (75, 54)    cast at 2500 ms (a read, animation 0x47, to 1999 ms,
+//                      then the cast gesture), action 2500 + CastTime, round 6 s
+//   anything else      cast at 500 ms, action 500 + CastTime, round 6 s
+// Haste is never read, and items take no Quicken. The round, started when the
+// call finds none (StartCombatRoundCast), is what paces uses: the wait queued
+// ahead of the next one holds through it. The round's length is cut by the
+// action (DecrementRoundLength) and its timer paused for the action
+// (SetPauseTimer), so a round outlasting its action takes exactly its length.
+// A Quickened spell, for comparison: cast at 1000 ms (conjure 500, cast 500),
+// action 1000 + CastTime, round 3 s.
+//
+// A marked use gets the 3 s round, and a scroll gets a 1000 ms read, so that
+// a scroll's action is exactly a Quickened spell's. (A wand's or the Scroll of
+// Secrets' is already shorter.) The read is cut by starting the action's clock
+// QUICK_SCROLL_READ_CUT early: the engine keeps its start time in the node's
+// parameters 7 and 8 (world day and time) and sets them only on a call that
+// finds both 0, and every point in the use (read to gesture, cast, end) is
+// measured from it, so all of them come that much sooner and nothing else in
+// the use changes. The round must then be started on the engine's own numbers,
+// as it cuts and pauses it by the uncut action: it is started at the fast
+// length plus the cut, and the pause shortened by the cut after the call,
+// which leaves both the round and its pause what a Quickened spell's would be.
+// An action longer than its round (a 3 s CastTime) overruns it as a Quickened
+// spell's does, through the engine's own overlap.
+//
+// The mark is the item's local int QUICKENED_USE, set or deleted by the
+// module's NWNX_ON_USE_ITEM_BEFORE handler for every use: the client's,
+// ActionUseItemOnObject's and AtLocation's, and a talent's
+// (AddUseTalentOnObjectActions and AtLocation call CNWSCreature::UseItem too).
+// It is read on the action's first call and left in place: several uses
+// queued at once are all marked as they are queued, before the first starts,
+// and each must find it. Deleting it on reading was tried first, on dev
+// (2026-11-26): four scrolls queued together read the first quickened and the
+// other three at the stock pace. The next use of the item sets or clears it
+// afresh anyway.
+//
+// Only a first call that starts a round changes the round; one that finds a
+// round running (an attack round left uncut, for a creature without
+// NWNX_RISENHOLM_CAST_CUTS_ROUND) runs inside it, as the engine does then.
+
+static CExoString s_sQuickenedUse = "QUICKENED_USE";
+static constexpr int32_t QUICK_SCROLL_READ_CUT = 1500;
+static constexpr uint32_t BASE_ITEM_SCROLL_DELETED = 54;
+static constexpr uint32_t BASE_ITEM_SPELLSCROLL = 75;
+
+static_assert(offsetof(CNWSObjectActionNode, m_pParameter) == 0x38, "CNWSObjectActionNode layout changed");
+static_assert(offsetof(CNWSCombatRound, m_nPauseTimer) == 0x2f24, "CNWSCombatRound layout changed");
+
+// Set for the length of a first call that should start a quickened round, for
+// the StartCombatRoundCast hook below.
+static CNWSCombatRound *s_pQuickItemRound = nullptr;
+static int32_t s_nQuickItemReadCut = 0;
+static bool s_bQuickItemRoundStarted = false;
+
+static int32_t GetFastSpellcastRound()
+{
+    return Globals::Rules()->GetRulesetIntEntry(CRULES_HASHEDSTR("FAST_SPELLCAST_ROUND"), 3000);
+}
+
+static Hooks::Hook s_ItemCastRoundHook = Hooks::HookFunction(&CNWSCreature::AIActionItemCastSpell,
+    +[](CNWSCreature *pCreature, CNWSObjectActionNode *pNode) -> uint32_t
+    {
+        auto *pRound = pCreature->m_pcCombatRound;
+        const bool bWatch = GetWatchCutRound(pRound);
+        bool bQuick = false;
+        int32_t nReadCut = 0;
+
+        if (pRound && !pNode->m_pParameter[7] && !pNode->m_pParameter[8])
+        {
+            auto *pItem = Utils::AsNWSItem(Utils::GetGameObject((ObjectID)(uintptr_t)pNode->m_pParameter[0]));
+
+            if (pItem && pItem->m_ScriptVars.GetInt(s_sQuickenedUse))
+            {
+                bQuick = true;
+
+                if (pItem->m_nBaseItem == BASE_ITEM_SPELLSCROLL || pItem->m_nBaseItem == BASE_ITEM_SCROLL_DELETED)
+                {
+                    // The same timer the engine reads, as it reads it.
+                    auto *pTimer = Globals::AppManager()->m_pServerExoApp->GetActiveTimer(pCreature->m_idSelf);
+                    uint32_t nDay = 0, nTime = 0, nStartDay = 0, nStartTime = 0;
+
+                    if (pTimer)
+                    {
+                        pTimer->GetWorldTime(&nDay, &nTime);
+
+                        // Fails only in the module's first moments, before
+                        // there is that much time to go back.
+                        if (pTimer->SubtractWorldTimes(nDay, nTime, 0, QUICK_SCROLL_READ_CUT, &nStartDay, &nStartTime) == 0 &&
+                            (nStartDay || nStartTime))
+                        {
+                            pNode->m_pParameter[7] = (intptr_t)nStartDay;
+                            pNode->m_pParameter[8] = (intptr_t)nStartTime;
+                            nReadCut = QUICK_SCROLL_READ_CUT;
+                        }
+                    }
+                }
+
+                if (!pRound->m_bRoundStarted)
+                {
+                    s_pQuickItemRound = pRound;
+                    s_nQuickItemReadCut = nReadCut;
+                    s_bQuickItemRoundStarted = false;
+                }
+            }
+        }
+
+        auto retVal = s_ItemCastRoundHook->CallOriginal<uint32_t>(pCreature, pNode);
+
+        if (bQuick)
+        {
+            const bool bStarted = s_pQuickItemRound == pRound && s_bQuickItemRoundStarted;
+            s_pQuickItemRound = nullptr;
+
+            // The engine paused the round for the uncut action; take the cut
+            // off. StartCombatRoundCast zeroed the pause, so this call's
+            // SetPauseTimer is all it holds.
+            if (bStarted && nReadCut > 0 && pRound->m_bRoundPaused && pRound->m_oidRoundPausedBy == pCreature->m_idSelf)
+                pRound->m_nPauseTimer = std::max(0, pRound->m_nPauseTimer - nReadCut);
+
+            if (GetLogCombatRound())
+                LOG_INFO("Combat round [%lld] %x: quickened item use, read cut %d ms, %s (length left %d, paused %d)",
+                         (long long)CombatRoundLogClock(), pCreature->m_idSelf, nReadCut,
+                         bStarted ? "round started" : "no round started",
+                         pRound->m_nRoundLength - pRound->m_nTimer, pRound->m_nPauseTimer);
+        }
+
+        SettleCutRound(pCreature, pRound, bWatch);
+        return retVal;
+    }, Hooks::Order::VeryEarly);
 
 static Hooks::Hook s_KeepRoundClearActionHook = Hooks::HookFunction(Functions::_ZN12CNWSCreature11ClearActionEP20CNWSObjectActionNodei,
     (void*)+[](CNWSCreature *pCreature, CNWSObjectActionNode *pNode, BOOL bIsTopmostAction) -> BOOL
@@ -5058,9 +5220,17 @@ static ObjectID HostileActionTarget(const CNWSObjectActionNode *pNode)
 static_assert(offsetof(CNWSObjectActionNode, m_pParameter) == 0x38, "CNWSObjectActionNode layout changed");
 static_assert(offsetof(CNWSObjectActionNode, m_nGroupActionId) == 0x98, "CNWSObjectActionNode layout changed");
 
+// Below, with "a cast stops when its target hides".
+static void RetargetCastsToDecoy(CNWSCreature *pCreature, CNWSCreature *pTarget);
+
 static Hooks::Hook s_ClearHostileActionsHook = Hooks::HookFunction(&CNWSCreature::ClearHostileActionsVersus,
     +[](CNWSCreature *pCreature, CNWSCreature *pTarget) -> void
     {
+        // A hostile cast at a creature with a decoy goes to the decoy before
+        // the walk below can find it aimed at the creature.
+        if (pTarget)
+            RetargetCastsToDecoy(pCreature, pTarget);
+
         auto *pList = pCreature->m_lQueuedActions.m_pcExoLinkedListInternal;
 
         if (!GetSafeClearHostile() || !pTarget || !pList || !pList->pHead || !pList->pHead->pObject)
@@ -5157,6 +5327,303 @@ static Hooks::Hook s_ClearHostileActionsHook = Hooks::HookFunction(&CNWSCreature
         }
     }, Hooks::Order::Early);
 
+// RISENHOLM MODIFICATION: a cast stops when its target hides from its caster,
+// until the spell is let go, or goes to the target's decoy.
+//
+// The engine drops a cast aimed at a creature that turns invisible to its
+// caster, or that its caster fails to spot as it hides in plain sight
+// (ClearHostileActionsVersus, above, from DoPerceptionUpdateOnCreature), but
+// only while the conjure runs. The clear goes through ClearAction, which
+// refuses the node once AIActionCastSpell has set m_bInterruptable to 0 at the
+// end of the conjure (8193.37, 0x5bd8e0), and the spell is let go
+// (SpellCastAndImpact) 500 ms after that. Measured on dev 2026-11-26 with a
+// cheat Magic Missile (1,500 ms conjure) at a commoner made invisible, or
+// hidden with Hide in Plain Sight: 0.6 s in, the cast was dropped; 1.7 s in,
+// the missiles landed. A Shadow Step goes off 500 ms after it is pressed, so
+// one pressed in answer to a spell's telegraph often fell in that half second.
+//
+// So each frame of a cast at another creature, until the spell is let go
+// (m_bLastSpellCast, which the cast clears on its first frame and
+// SpellCastAndImpact sets), asks whether the caster still sees its target: the
+// node for it in the caster's VisibleList, m_bSeen. A target the caster has
+// seen during the cast that is now unseen AND hidden -- in stealth mode,
+// invisible to the caster (GetInvisible, which knows See Invisibility and the
+// rest), or the caster blind, the three the perception update counts as
+// hidden -- stops the cast there, as the engine's own line of sight failure
+// stops one: feedback 21 ("cast lost target"), the spell taken out of the
+// round. The slot is kept if the conjure had not run, and spent if it had,
+// as with the engine's failures after that point.
+//
+// A target that only walked out of the caster's perception range, or behind
+// a wall, is left alone, as before (the engine checks line of sight once, as
+// the conjure ends): spells reach 40 m and most creatures perceive 20 m, so
+// counting those would let anyone cancel a spell by running from it. Nor is a
+// cast begun at a creature the caster did not see (one it only heard, or a
+// script's cast) stopped, until the caster has seen it and lost it.
+//
+// A decoy: a hostile spell (spells.2da HostileSetting) at a creature carrying
+// a CAST_DECOY local object that is a living creature in the caster's area
+// goes to the decoy instead of stopping, both here and in the engine's own
+// clear, which the hook above hands to RetargetCastsToDecoy first so that its
+// walk no longer finds them. The caster then runs pw_cast_decoy at the top of
+// the next frame, with CAST_DECOY_FROM and CAST_DECOY_TARGET locals naming the
+// old target and the decoy, for the module to move what it had tied to the
+// old target (the spell's telegraph follows it). Shadow Clone sets CAST_DECOY
+// to the clone. A friendly spell is never given to a decoy; it stops.
+//
+// Item casts (AIActionItemCastSpell) and instant casts are left alone. On
+// unless NWNX_RISENHOLM_CAST_LOSES_SIGHT=n.
+static bool GetCastLosesSight()
+{
+    static const bool s_bOn = []() -> bool
+    {
+        bool b = Config::Get<bool>("CAST_LOSES_SIGHT", true);
+        LOG_INFO("A cast stops when its target hides, until the spell is let go: %s", b ? "on" : "off");
+        return b;
+    }();
+
+    return s_bOn;
+}
+
+static const bool s_bCastLosesSightLogged = (GetCastLosesSight(), true);
+
+static_assert(offsetof(CNWSObject, m_bLastSpellCast) == 0x21c, "CNWSObject layout changed");
+static_assert(offsetof(CNWSCreature, m_nStealthMode) == 0x6e5, "CNWSCreature layout changed");
+static_assert(offsetof(CNWSCreature, m_bLastSpellUnReadied) == 0x814, "CNWSCreature layout changed");
+static_assert(offsetof(CNWSObjectActionNode, m_bInterruptable) == 0x9c, "CNWSObjectActionNode layout changed");
+
+// A cast's parameters, as AIActionCastSpell reads them: the spell, its target,
+// the target's position (three floats, each in the low half of its slot), and
+// the flags, in which 0x40000000 is an instant cast.
+static constexpr int32_t CAST_PARAM_SPELL = 0;
+static constexpr int32_t CAST_PARAM_TARGET = 5;
+static constexpr int32_t CAST_PARAM_TARGET_X = 6;
+static constexpr int32_t CAST_PARAM_FLAGS = 9;
+static constexpr uint32_t CAST_FLAG_INSTANT = 0x40000000;
+
+static constexpr uint16_t FEEDBACK_CAST_LOST_TARGET = 21;
+// The animation the engine's own cast failures set.
+static constexpr int32_t CAST_STOPPED_ANIMATION = 1;
+
+struct CastSight
+{
+    CNWSObjectActionNode *pNode;    // compared only: it may be gone
+    ObjectID oidTarget;
+    bool bSeen;                     // the caster has seen the target during the cast
+};
+
+// By caster. An entry goes when its cast ends, fails, or is cleared.
+static std::unordered_map<ObjectID, CastSight> s_CastSight;
+
+static CExoString s_sCastDecoy = "CAST_DECOY";
+static CExoString s_sCastDecoyFrom = "CAST_DECOY_FROM";
+static CExoString s_sCastDecoyTarget = "CAST_DECOY_TARGET";
+
+// A copy: GetFullName returns a temporary.
+static std::string CastName(CNWSCreature *pCreature)
+{
+    return pCreature && pCreature->m_pStats ? std::string(pCreature->m_pStats->GetFullName().CStr()) : "?";
+}
+
+static bool GetCastSeesTarget(CNWSCreature *pCaster, ObjectID oidTarget)
+{
+    auto *pVisible = pCaster->GetVisibleListElement(oidTarget);
+    return pVisible && pVisible->m_bSeen;
+}
+
+static bool GetCastTargetHidden(CNWSCreature *pCaster, CNWSCreature *pTarget)
+{
+    return pTarget->m_nStealthMode || pCaster->GetBlind() || pTarget->GetInvisible(pCaster);
+}
+
+static bool GetCastSpellHostile(const CNWSObjectActionNode *pNode)
+{
+    auto *pSpell = Globals::Rules()->m_pSpellArray->GetSpell((int32_t)pNode->m_pParameter[CAST_PARAM_SPELL]);
+    return pSpell && pSpell->m_bHostile;
+}
+
+// The living creature in the caster's area that a cast at pTarget goes to
+// instead, or null.
+static CNWSCreature *GetCastDecoy(CNWSCreature *pCaster, CNWSCreature *pTarget)
+{
+    const ObjectID oidDecoy = pTarget->m_ScriptVars.GetObject(s_sCastDecoy);
+
+    if (oidDecoy == Constants::OBJECT_INVALID || oidDecoy == pCaster->m_idSelf || oidDecoy == pTarget->m_idSelf)
+        return nullptr;
+
+    auto *pDecoy = Utils::AsNWSCreature(Utils::GetGameObject(oidDecoy));
+
+    if (!pDecoy || pDecoy->m_oidArea != pCaster->m_oidArea || pDecoy->GetDead())
+        return nullptr;
+
+    return pDecoy;
+}
+
+// Points the cast in pNode at pDecoy, and has the module told next frame.
+// The creature's own copies of the target are moved only where they still
+// name the old one; the next cast's first frame sets them afresh anyway.
+static void RetargetCast(CNWSCreature *pCaster, CNWSObjectActionNode *pNode, ObjectID oidFrom, CNWSCreature *pDecoy)
+{
+    const ObjectID oidCaster = pCaster->m_idSelf;
+    const ObjectID oidDecoy = pDecoy->m_idSelf;
+    const Vector vDecoy = pDecoy->m_vPosition;
+
+    pNode->m_pParameter[CAST_PARAM_TARGET] = (intptr_t)oidDecoy;
+    *reinterpret_cast<float*>(&pNode->m_pParameter[CAST_PARAM_TARGET_X])     = vDecoy.x;
+    *reinterpret_cast<float*>(&pNode->m_pParameter[CAST_PARAM_TARGET_X + 1]) = vDecoy.y;
+    *reinterpret_cast<float*>(&pNode->m_pParameter[CAST_PARAM_TARGET_X + 2]) = vDecoy.z;
+
+    if (pCaster->m_oidLastSpellTarget == oidFrom)
+    {
+        pCaster->m_oidLastSpellTarget = oidDecoy;
+        pCaster->m_vLastSpellTarget = vDecoy;
+    }
+    if (pCaster->m_oidSpellTarget == oidFrom)
+        pCaster->m_oidSpellTarget = oidDecoy;
+    if (pCaster->m_oidAttemptedSpellTarget == oidFrom)
+        pCaster->m_oidAttemptedSpellTarget = oidDecoy;
+
+    pCaster->m_ScriptVars.SetObject(s_sCastDecoyFrom, oidFrom);
+    pCaster->m_ScriptVars.SetObject(s_sCastDecoyTarget, oidDecoy);
+
+    auto *pFrom = Utils::AsNWSCreature(Utils::GetGameObject(oidFrom));
+    LOG_INFO("Cast lost sight: %s (%x) lost sight of %s (%x) casting spell %d; the cast goes to the decoy %s (%x)",
+             CastName(pCaster).c_str(), oidCaster, CastName(pFrom).c_str(), oidFrom,
+             (int32_t)pNode->m_pParameter[CAST_PARAM_SPELL], CastName(pDecoy).c_str(), oidDecoy);
+
+    Tasks::QueueOnMainThread([oidCaster]()
+    {
+        if (Utils::GetGameObject(oidCaster))
+            Utils::ExecuteScript("pw_cast_decoy", oidCaster);
+    });
+}
+
+static void RetargetCastsToDecoy(CNWSCreature *pCreature, CNWSCreature *pTarget)
+{
+    auto *pList = pCreature->m_lQueuedActions.m_pcExoLinkedListInternal;
+
+    if (!GetCastLosesSight() || !pList || !pList->pHead)
+        return;
+
+    CNWSCreature *pDecoy = GetCastDecoy(pCreature, pTarget);
+    if (!pDecoy)
+        return;
+
+    for (auto pos = pList->pHead; pos; pos = pos->pNext)
+    {
+        auto *pNode = static_cast<CNWSObjectActionNode*>(pos->pObject);
+
+        if (pNode && pNode->m_nActionId == ACTION_CASTSPELL &&
+            (ObjectID)pNode->m_pParameter[CAST_PARAM_TARGET] == pTarget->m_idSelf && GetCastSpellHostile(pNode))
+        {
+            RetargetCast(pCreature, pNode, pTarget->m_idSelf, pDecoy);
+        }
+    }
+}
+
+// Stops the cast the way AIActionCastSpell's own failures do, and returns
+// what they return (3, failed).
+static uint32_t StopCastLostSight(CNWSCreature *pCaster, CNWSObjectActionNode *pNode, CNWSCreature *pTarget)
+{
+    LOG_INFO("Cast lost sight: %s (%x) lost sight of %s (%x) casting spell %d; the cast stops (%s)",
+             CastName(pCaster).c_str(), pCaster->m_idSelf, CastName(pTarget).c_str(), pTarget->m_idSelf,
+             (int32_t)pNode->m_pParameter[CAST_PARAM_SPELL],
+             pNode->m_bInterruptable ? "in the conjure" : "after the conjure, the slot spent");
+
+    pCaster->SetAnimation(CAST_STOPPED_ANIMATION);
+    pCaster->SetLockOrientationToObject(Constants::OBJECT_INVALID);
+    pCaster->m_bLastSpellUnReadied = false;
+    pCaster->SendFeedbackMessage(FEEDBACK_CAST_LOST_TARGET);
+    pCaster->RemoveSpellActionFromRound();
+    pCaster->ProcessPendingCombatActions();
+
+    return 3;
+}
+
+// Entries whose caster has gone without its cast being cleared, once there
+// are enough of them to matter.
+static void PurgeCastSight()
+{
+    for (auto it = s_CastSight.begin(); it != s_CastSight.end();)
+        it = Utils::GetGameObject(it->first) ? std::next(it) : s_CastSight.erase(it);
+}
+
+static Hooks::Hook s_CastLosesSightHook = Hooks::HookFunction(&CNWSCreature::AIActionCastSpell,
+    +[](CNWSCreature *pCreature, CNWSObjectActionNode *pNode) -> uint32_t
+    {
+        if (!GetCastLosesSight() || !pNode)
+            return s_CastLosesSightHook->CallOriginal<uint32_t>(pCreature, pNode);
+
+        const ObjectID oidCaster = pCreature->m_idSelf;
+        const ObjectID oidTarget = (ObjectID)pNode->m_pParameter[CAST_PARAM_TARGET];
+        auto *pTarget = oidTarget == oidCaster ? nullptr : Utils::AsNWSCreature(Utils::GetGameObject(oidTarget));
+
+        const bool bWatch = pTarget &&
+                            !((uint32_t)pNode->m_pParameter[CAST_PARAM_FLAGS] & CAST_FLAG_INSTANT) &&
+                            pTarget->m_oidArea == pCreature->m_oidArea &&
+                            !(pCreature->m_pStats && pCreature->m_pStats->GetIsDM()) &&
+                            !(pTarget->m_pStats && pTarget->m_pStats->GetIsDM());
+
+        if (!bWatch)
+        {
+            s_CastSight.erase(oidCaster);
+        }
+        else
+        {
+            const bool bSeen = GetCastSeesTarget(pCreature, oidTarget);
+            auto it = s_CastSight.find(oidCaster);
+
+            if (it == s_CastSight.end() || it->second.pNode != pNode || it->second.oidTarget != oidTarget)
+            {
+                if (s_CastSight.size() >= 1024)
+                    PurgeCastSight();
+
+                s_CastSight[oidCaster] = {pNode, oidTarget, bSeen};
+            }
+            else if (bSeen)
+            {
+                it->second.bSeen = true;
+            }
+            else if (it->second.bSeen && !pCreature->m_bLastSpellCast && GetCastTargetHidden(pCreature, pTarget))
+            {
+                CNWSCreature *pDecoy = GetCastSpellHostile(pNode) ? GetCastDecoy(pCreature, pTarget) : nullptr;
+
+                if (!pDecoy)
+                {
+                    s_CastSight.erase(it);
+                    return StopCastLostSight(pCreature, pNode, pTarget);
+                }
+
+                RetargetCast(pCreature, pNode, oidTarget, pDecoy);
+                it->second = {pNode, pDecoy->m_idSelf, GetCastSeesTarget(pCreature, pDecoy->m_idSelf)};
+            }
+        }
+
+        const uint32_t nResult = s_CastLosesSightHook->CallOriginal<uint32_t>(pCreature, pNode);
+
+        if (nResult != 1)
+            s_CastSight.erase(oidCaster);
+
+        return nResult;
+    }, Hooks::Order::Early);
+
+static Hooks::Hook s_CastLosesSightClearHook = Hooks::HookFunction(Functions::_ZN12CNWSCreature11ClearActionEP20CNWSObjectActionNodei,
+    (void*)+[](CNWSCreature *pCreature, CNWSObjectActionNode *pNode, BOOL bIsTopmostAction) -> BOOL
+    {
+        const BOOL bCleared = s_CastLosesSightClearHook->CallOriginal<BOOL>(pCreature, pNode, bIsTopmostAction);
+
+        // Only a node the engine agreed to clear. One it refused (a cast whose
+        // conjure has run) carries on, and must keep its watch.
+        if (bCleared && !s_CastSight.empty())
+        {
+            auto it = s_CastSight.find(pCreature->m_idSelf);
+            if (it != s_CastSight.end() && it->second.pNode == pNode)
+                s_CastSight.erase(it);
+        }
+
+        return bCleared;
+    }, Hooks::Order::Early);
+
 static Hooks::Hook s_KeepRoundStartHook = Hooks::HookFunction(&CNWSCombatRound::StartCombatRound,
     +[](CNWSCombatRound *pRound, ObjectID oidTarget) -> void
     {
@@ -5174,6 +5641,15 @@ static Hooks::Hook s_KeepRoundStartCastHook = Hooks::HookFunction(&CNWSCombatRou
     +[](CNWSCombatRound *pRound, uint32_t nRoundLength) -> void
     {
         ForgetKeptRoundAttacks(pRound, "cast round started");
+
+        // A quickened item use (above): the fast length, plus the read cut
+        // that its caller takes back off the pause.
+        if (pRound == s_pQuickItemRound && !s_bQuickItemRoundStarted)
+        {
+            s_bQuickItemRoundStarted = true;
+            nRoundLength = std::min<uint32_t>(nRoundLength, GetFastSpellcastRound()) + s_nQuickItemReadCut;
+        }
+
         s_KeepRoundStartCastHook->CallOriginal<void>(pRound, nRoundLength);
 
         if (GetLogCombatRound() && pRound->m_pBaseCreature)

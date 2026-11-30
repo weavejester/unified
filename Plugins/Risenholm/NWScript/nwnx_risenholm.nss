@@ -61,6 +61,12 @@ void NWNX_Risenholm_ForceAppearanceUpdate(object oCreature, int bFullObjectUpdat
 /// @param oCreature The creature whose body parts should be reloaded.
 void NWNX_Risenholm_RefreshBodyParts(object oCreature);
 
+/// @brief Log every object update written for oObject, to any player, or stop.
+/// @note A debug tool: one UPDATETRACE line in the server log per update per player,
+/// with the time, the bytes the object took against the message limit, and its walk.
+/// Kept until turned off or the server stops.
+void NWNX_Risenholm_SetUpdateTrace(object oObject, int bOn);
+
 /// @brief Send oPlayer's pending game object updates now, instead of on the server's next update cycle.
 /// @note The server sends each player object updates at most every game-obj-update-interval
 /// (200 ms by default), timed from the last send, so a script's change reaches the client a
@@ -177,17 +183,15 @@ int NWNX_Risenholm_SetPerceptionRange(object oCreature, int nRange);
 /// @brief oCreature's perception range (8-11, 12 for a player character), or -1.
 int NWNX_Risenholm_GetPerceptionRange(object oCreature);
 
-/// @brief Give oMirror every drive oDriver is given from a player's drive
-/// message (movement by W A S D Q E), with the same position, facing, and keys,
-/// in the same frame, so the server moves the two alike and other players see
-/// them move together. oMirror OBJECT_INVALID stops it. A driver has one mirror
-/// at most. Only drives from a message are mirrored, in the same area only;
-/// collisions are the caller's to turn off. Returns FALSE if oDriver is no
-/// creature, or oMirror is neither a creature nor OBJECT_INVALID, or is oDriver.
-int NWNX_Risenholm_SetDriveMirror(object oDriver, object oMirror);
+/// @brief Lock nFactionId (an NPC faction, as NWNX_Creature_GetFaction gives it)
+/// against attacks, or unlock it. An attack, harmful spell, or kill aimed at a
+/// member by anyone it does not already count an enemy then changes no
+/// reputation at all: not the member's, not a witness's, and not the attacker's
+/// standing with any faction. Kept until the server stops.
+void NWNX_Risenholm_SetFactionReputationLocked(int nFactionId, int bLocked = TRUE);
 
-/// @brief The creature oDriver's drives are mirrored to, or OBJECT_INVALID.
-object NWNX_Risenholm_GetDriveMirror(object oDriver);
+/// @brief TRUE if NWNX_Risenholm_SetFactionReputationLocked locked nFactionId.
+int NWNX_Risenholm_GetFactionReputationLocked(int nFactionId);
 
 /// @brief Have oPlayer's client load sNew wherever it would load sOld, for one
 /// resource type (2002 a model; 2001 every texture type, as SetTextureOverride
@@ -631,19 +635,18 @@ int NWNX_Risenholm_GetPerceptionRange(object oCreature)
     return NWNXPopInt();
 }
 
-int NWNX_Risenholm_SetDriveMirror(object oDriver, object oMirror)
+void NWNX_Risenholm_SetFactionReputationLocked(int nFactionId, int bLocked = TRUE)
 {
-    NWNXPushObject(oMirror);
-    NWNXPushObject(oDriver);
-    NWNXCall(NWNX_Risenholm, "SetDriveMirror");
-    return NWNXPopInt();
+    NWNXPushInt(bLocked);
+    NWNXPushInt(nFactionId);
+    NWNXCall(NWNX_Risenholm, "SetFactionReputationLocked");
 }
 
-object NWNX_Risenholm_GetDriveMirror(object oDriver)
+int NWNX_Risenholm_GetFactionReputationLocked(int nFactionId)
 {
-    NWNXPushObject(oDriver);
-    NWNXCall(NWNX_Risenholm, "GetDriveMirror");
-    return NWNXPopObject();
+    NWNXPushInt(nFactionId);
+    NWNXCall(NWNX_Risenholm, "GetFactionReputationLocked");
+    return NWNXPopInt();
 }
 
 string NWNX_Risenholm_GetAnimationReplace(object oObject, string sOld)
@@ -665,6 +668,13 @@ void NWNX_Risenholm_RefreshBodyParts(object oCreature)
 {
     NWNXPushObject(oCreature);
     NWNXCall(NWNX_Risenholm, "RefreshBodyParts");
+}
+
+void NWNX_Risenholm_SetUpdateTrace(object oObject, int bOn)
+{
+    NWNXPushInt(bOn);
+    NWNXPushObject(oObject);
+    NWNXCall(NWNX_Risenholm, "SetUpdateTrace");
 }
 
 void NWNX_Risenholm_FlushObjectUpdates(object oPlayer)
