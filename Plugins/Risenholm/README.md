@@ -812,6 +812,35 @@ is the same test the engine uses to decide whether a client is told about a crea
 always get it, as does the damaged creature itself, and damage to placeables and doors is
 unaffected. Attack rolls, deaths, and saving throws are separate messages and are not changed.
 
+### SetCombatLogScope / GetCombatLogScope
+
+```c
+int NWNX_Risenholm_SetCombatLogScope(object oPlayer, int nMessage, int nScope);
+int NWNX_Risenholm_GetCombatLogScope(object oPlayer, int nMessage);
+```
+
+Keeps a player's combat log lines of one kind (`nMessage`, an `NWNX_FEEDBACK_COMBATLOG_*` type)
+only when they are about that player or an ally. `NWNX_Feedback` can hide a kind of line for a
+player outright, but it cannot tell whose line it is. Every combat log line carries the creatures
+it names, and a line naming two puts the one acting first: the attacker, the damager, the killer,
+or the caster. So the same hook as above drops a line by scope. `NWNX_RISENHOLM_COMBATLOG_SCOPE_ALL`
+(0) keeps every line, as the engine sends them. Otherwise the scope is a sum of flags, and a line
+is kept when it matches any of them:
+
+- `NWNX_RISENHOLM_COMBATLOG_SCOPE_INCOMING` (1): aimed at the player, such as attacks on them.
+- `NWNX_RISENHOLM_COMBATLOG_SCOPE_OUTGOING` (2): made by the player, such as their attacks.
+- `NWNX_RISENHOLM_COMBATLOG_SCOPE_ALLY_INCOMING` (4): aimed at an ally.
+- `NWNX_RISENHOLM_COMBATLOG_SCOPE_ALLY_OUTGOING` (8): made by an ally.
+
+So 2 + 8 keeps the player's attacks and their summon's, and 8 alone only the summon's. A line
+naming one creature (a saving throw, a skill check) counts that one as both the actor and the one
+acted on, and a line naming none is kept. The player is their PC and whatever they control. An ally
+is a creature whose master is the player, or whose master's master is, a few steps up: summons,
+animal companions, familiars, henchmen, and henchmen's summons. `oPlayer` can be the PC or what
+its player controls. The scopes are kept in memory until the server stops, so the module sets them
+again at every login. `GetCombatLogScope` returns -1 for anything that is not a player; a build
+without these functions answers 0, which is how the module tells the two apart.
+
 ### SetDamageLevelBase
 
 The health text under a creature's name on mouse-over ("Unscathed") is a row of

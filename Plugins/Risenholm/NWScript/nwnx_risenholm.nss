@@ -163,6 +163,30 @@ int NWNX_Risenholm_SetDisplayedHead(object oCreature, int nHead);
 /// @brief The head oCreature is drawn with (see SetDisplayedHead), or -1.
 int NWNX_Risenholm_GetDisplayedHead(object oCreature);
 
+/// Combat log scopes, for NWNX_Risenholm_SetCombatLogScope: ALL, or a sum of the four flags.
+const int NWNX_RISENHOLM_COMBATLOG_SCOPE_ALL           = 0; ///< every line, as the engine sends them
+const int NWNX_RISENHOLM_COMBATLOG_SCOPE_INCOMING      = 1; ///< lines aimed at the player
+const int NWNX_RISENHOLM_COMBATLOG_SCOPE_OUTGOING      = 2; ///< lines made by the player
+const int NWNX_RISENHOLM_COMBATLOG_SCOPE_ALLY_INCOMING = 4; ///< lines aimed at an ally
+const int NWNX_RISENHOLM_COMBATLOG_SCOPE_ALLY_OUTGOING = 8; ///< lines made by an ally
+
+/// @brief Keep oPlayer's combat log lines of one kind only when they are about them.
+/// @note An ally is a creature with the player as its master, or its master's master: a summon,
+/// an animal companion, a familiar, a henchman, a henchman's summon. In a line naming two creatures
+/// the first is the one acting (the attacker, the caster), which the OUTGOING flags ask about, and
+/// the second the one acted on, which the INCOMING flags ask about; a line naming one (a saving
+/// throw, a skill check) counts that one as both. A line is kept when it matches any flag set.
+/// @note Kept in memory until the server stops: set it again at login.
+/// @param oPlayer A player's PC, or whatever the player controls.
+/// @param nMessage A combat log message type, NWNX_FEEDBACK_COMBATLOG_* in nwnx_feedback.
+/// @param nScope NWNX_RISENHOLM_COMBATLOG_SCOPE_ALL, or a sum of the other four.
+/// @return TRUE, or FALSE for no player, or a type or scope out of range.
+int NWNX_Risenholm_SetCombatLogScope(object oPlayer, int nMessage, int nScope);
+
+/// @brief oPlayer's scope for combat log lines of type nMessage (see SetCombatLogScope).
+/// @return NWNX_RISENHOLM_COMBATLOG_SCOPE_*, or -1 when oPlayer is no player.
+int NWNX_Risenholm_GetCombatLogScope(object oPlayer, int nMessage);
+
 /// Perception ranges, as a creature blueprint's PerceptionRange field holds them:
 /// rows of ranges.2da, with the sight and hearing distances out of combat.
 const int NWNX_RISENHOLM_PERCEPTION_RANGE_SHORT   = 8;  ///< 5m sight, 5m hearing
@@ -630,6 +654,23 @@ int NWNX_Risenholm_GetDisplayedHead(object oCreature)
 {
     NWNXPushObject(oCreature);
     NWNXCall(NWNX_Risenholm, "GetDisplayedHead");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_SetCombatLogScope(object oPlayer, int nMessage, int nScope)
+{
+    NWNXPushInt(nScope);
+    NWNXPushInt(nMessage);
+    NWNXPushObject(oPlayer);
+    NWNXCall(NWNX_Risenholm, "SetCombatLogScope");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_GetCombatLogScope(object oPlayer, int nMessage)
+{
+    NWNXPushInt(nMessage);
+    NWNXPushObject(oPlayer);
+    NWNXCall(NWNX_Risenholm, "GetCombatLogScope");
     return NWNXPopInt();
 }
 

@@ -31,6 +31,7 @@
 #include <cmath>
 #include <dlfcn.h>
 #include <unordered_map>
+#include <array>
 #include <deque>
 #include "API/CExoLinkedListInternal.hpp"
 #include "API/CNWSScriptVar.hpp"
@@ -5725,6 +5726,159 @@ static Hooks::Hook s_AIActionAttackObjectHook = Hooks::HookFunction(&CNWSCreatur
         return retVal;
     }, Hooks::Order::Early);
 
+// RISENHOLM MODIFICATION: combat log lines kept only when they are about the reader.
+//
+// The Combat Log page of the module's Options window (pw_inc_cmbtlog.nss) lets
+// a player keep a kind of combat log line only when it is about them or their
+// allies: say, attack rolls they make and attack rolls against them, and no
+// one else's. NWNX_Feedback can drop a kind of line for a player outright, but
+// its hook knows only the kind (the minor) and the reader, not who it names.
+//
+// Every combat log line carries the creatures it names in its message data's
+// object list, and CNWSMessage::SendServerToPlayerCCMessage writes them from
+// there with CNWCCMessageData::GetObjectID (read from the 8193.37-17
+// disassembly, 2026-11-30). A line naming two puts the one acting in slot 0
+// and the one acted on in slot 1: damage (3), death (4), attack (5), special
+// attack (6), spellcasting (8), counterspell (12), and touch attack (13). The
+// rest name one creature: saving throw (7), skill (9), spell resistance (10),
+// initiative (14), and dispel (15).
+//
+// A scope for each player and minor, as four flags, the four columns the page
+// shows under You and Associates. A line is kept when it matches any flag set:
+//   COMBATLOG_SCOPE_INCOMING: slot 1 is the player (attacks on them).
+//   COMBATLOG_SCOPE_OUTGOING: slot 0 is the player (their attacks).
+//   COMBATLOG_SCOPE_ALLY_INCOMING: slot 1 is an ally.
+//   COMBATLOG_SCOPE_ALLY_OUTGOING: slot 0 is an ally.
+// No flag at all keeps every line. A line naming one creature counts that one
+// as both the actor and the acted on, so a player's own saving throws and skill
+// checks match either of the player's flags. A line naming none is kept, as
+// there is nothing to judge it by. "The player" is both their PC
+// (m_oidPCObject) and whatever they control (m_oidNWSObject, a possessed
+// familiar). An ally is a creature whose master, or whose master's master and
+// so on a few steps up, is either: a summon, an animal companion, a familiar,
+// a henchman, a henchman's summon, and a dominated creature.
+//
+// The caller owns the message data, which NWNX_Feedback relies on too when it
+// drops a line, so dropping one send leaks nothing. Kept in memory by the PC's
+// object id, which a PC keeps through a relog within a server run; the module
+// sets every scope again at each login (pw_mod_en_clog), so nothing is saved.
+constexpr uint8_t COMBATLOG_SCOPE_ALL           = 0;
+constexpr uint8_t COMBATLOG_SCOPE_INCOMING      = 1;
+constexpr uint8_t COMBATLOG_SCOPE_OUTGOING      = 2;
+constexpr uint8_t COMBATLOG_SCOPE_ALLY_INCOMING = 4;
+constexpr uint8_t COMBATLOG_SCOPE_ALLY_OUTGOING = 8;
+constexpr uint8_t COMBATLOG_SCOPE_EVERY         = 15;   // every flag above
+constexpr int32_t COMBATLOG_MINOR_COUNT         = 32;   // a minor is a byte; the engine's own switch stops at 0x17
+
+static std::unordered_map<ObjectID, std::array<uint8_t, COMBATLOG_MINOR_COUNT>> s_CombatLogScopes;   // PC -> scope per minor
+
+// The scope flags a creature matches in a line: as the actor, OUTGOING for the
+// player and ALLY_OUTGOING for an ally; as the one acted on, the INCOMING pair.
+static uint8_t CombatLogFlagsFor(const CNWSPlayer *pPlayer, ObjectID oid, bool bActor, bool bActedOn)
+{
+    for (int32_t nStep = 0; nStep < 5 && oid != Constants::OBJECT_INVALID; nStep++)
+    {
+        if (oid == pPlayer->m_oidPCObject || oid == pPlayer->m_oidNWSObject)
+        {
+            const bool bAlly = nStep > 0;
+            return (bActor   ? (bAlly ? COMBATLOG_SCOPE_ALLY_OUTGOING : COMBATLOG_SCOPE_OUTGOING) : 0) |
+                   (bActedOn ? (bAlly ? COMBATLOG_SCOPE_ALLY_INCOMING : COMBATLOG_SCOPE_INCOMING) : 0);
+        }
+
+        auto *pCreature = Utils::AsNWSCreature(Utils::GetGameObject(oid));
+        if (!pCreature)
+            return 0;
+
+        oid = pCreature->m_oidMaster;
+    }
+
+    return 0;
+}
+
+// TRUE when the reader's scope for this minor leaves the line out.
+static bool CombatLogScopeDrops(uint32_t nPlayerId, uint8_t nMinor, CNWCCMessageData *pMessageData)
+{
+    if (s_CombatLogScopes.empty() || nMinor >= COMBATLOG_MINOR_COUNT || !pMessageData)
+        return false;
+
+    auto *pPlayer = Globals::AppManager()->m_pServerExoApp->GetClientObjectByPlayerId(nPlayerId);
+    if (!pPlayer)
+        return false;
+
+    auto it = s_CombatLogScopes.find(pPlayer->m_oidPCObject);
+    if (it == s_CombatLogScopes.end())
+        return false;
+
+    const uint8_t nScope   = it->second[nMinor];
+    const int32_t nObjects = pMessageData->m_oidParamObjectID.num;
+    if (nScope == COMBATLOG_SCOPE_ALL || nObjects <= 0)
+        return false;
+
+    const uint8_t nMatched = nObjects == 1
+        ? CombatLogFlagsFor(pPlayer, pMessageData->GetObjectID(0), true, true)
+        : CombatLogFlagsFor(pPlayer, pMessageData->GetObjectID(0), true, false) |
+          CombatLogFlagsFor(pPlayer, pMessageData->GetObjectID(1), false, true);
+
+    return !(nMatched & nScope);
+}
+
+// Keep oPlayer's combat log lines of minor nMinor (NWNX_FEEDBACK_COMBATLOG_*)
+// only when they are about the player or an ally (above): nScope 0 keeps all,
+// and otherwise is a sum of flags, 1 for those aimed at the player, 2 for those
+// they made, and 4 and 8 for the same of an ally. oPlayer is the PC or
+// whatever its player controls. Returns TRUE, or FALSE for no player, or a
+// minor or scope out of range.
+NWNX_EXPORT ArgumentStack SetCombatLogScope(ArgumentStack&& args)
+{
+    const auto oid    = args.extract<ObjectID>();
+    const auto nMinor = args.extract<int32_t>();
+    const auto nScope = args.extract<int32_t>();
+
+    if (nMinor < 0 || nMinor >= COMBATLOG_MINOR_COUNT || nScope < 0 || (nScope & ~COMBATLOG_SCOPE_EVERY))
+        return 0;
+
+    auto *pPlayer = Risenholm::FindPlayerForCreature(oid);
+    if (!pPlayer)
+        return 0;
+
+    const ObjectID oidPC = pPlayer->m_oidPCObject;
+    auto it = s_CombatLogScopes.find(oidPC);
+    if (it == s_CombatLogScopes.end())
+    {
+        if (nScope == COMBATLOG_SCOPE_ALL)
+            return 1;
+
+        it = s_CombatLogScopes.emplace(oidPC, std::array<uint8_t, COMBATLOG_MINOR_COUNT>{}).first;
+    }
+
+    it->second[nMinor] = (uint8_t)nScope;
+
+    // A player with every scope at All costs the hook nothing: no entry at all.
+    bool bAnySet = false;
+    for (auto nEach : it->second)
+        bAnySet |= nEach != COMBATLOG_SCOPE_ALL;
+    if (!bAnySet)
+        s_CombatLogScopes.erase(it);
+
+    return 1;
+}
+
+// oPlayer's scope for minor nMinor, or -1 for no player or a minor out of
+// range. A build without this answers 0 for anything, so the module's -1 test
+// on a non-player tells whether the server has it.
+NWNX_EXPORT ArgumentStack GetCombatLogScope(ArgumentStack&& args)
+{
+    const auto oid    = args.extract<ObjectID>();
+    const auto nMinor = args.extract<int32_t>();
+
+    auto *pPlayer = Risenholm::FindPlayerForCreature(oid);
+    if (!pPlayer || nMinor < 0 || nMinor >= COMBATLOG_MINOR_COUNT)
+        return -1;
+
+    auto it = s_CombatLogScopes.find(pPlayer->m_oidPCObject);
+    return it == s_CombatLogScopes.end() ? 0 : (int32_t)it->second[nMinor];
+}
+
 // RISENHOLM MODIFICATION: no damage message about a creature the reader cannot perceive.
 //
 // CNWSEffectListHandler::OnApplyDamage builds the damage message with the
@@ -5751,11 +5905,17 @@ static Hooks::Hook s_AIActionAttackObjectHook = Hooks::HookFunction(&CNWSCreatur
 //
 // The message data belongs to OnApplyDamage, which frees it after the
 // broadcast, so dropping one send leaks nothing.
-static Hooks::Hook s_DamageMessageHook = Hooks::HookFunction(&CNWSMessage::SendServerToPlayerCCMessage,
+//
+// The same hook first asks the reader's combat log scope (above), for every
+// minor.
+static Hooks::Hook s_CombatLogMessageHook = Hooks::HookFunction(&CNWSMessage::SendServerToPlayerCCMessage,
     +[](CNWSMessage *pMessage, uint32_t nPlayerId, uint8_t nMinor, CNWCCMessageData *pMessageData,
         CNWSCombatAttackData *pAttackData) -> int32_t
     {
         constexpr uint8_t CC_MESSAGE_DAMAGE = 3;
+
+        if (CombatLogScopeDrops(nPlayerId, nMinor, pMessageData))
+            return false;
 
         if (nMinor == CC_MESSAGE_DAMAGE && pMessageData && pMessageData->m_oidParamObjectID.num > 1)
         {
@@ -5772,7 +5932,7 @@ static Hooks::Hook s_DamageMessageHook = Hooks::HookFunction(&CNWSMessage::SendS
             }
         }
 
-        return s_DamageMessageHook->CallOriginal<int32_t>(pMessage, nPlayerId, nMinor, pMessageData, pAttackData);
+        return s_CombatLogMessageHook->CallOriginal<int32_t>(pMessage, nPlayerId, nMinor, pMessageData, pAttackData);
     }, Hooks::Order::Early);
 
 // RISENHOLM MODIFICATION: use a single-use Cast Spell item at once.
