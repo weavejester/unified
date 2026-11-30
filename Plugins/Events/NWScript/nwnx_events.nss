@@ -1148,6 +1148,7 @@ _______________________________________
     POS_Y                 | float  | |
     POS_Z                 | float  | |
     RUN_TO_POINT          | int    | TRUE if player is running, FALSE if player is walking (eg when shift clicking) |
+    OBJECT                | object | What was clicked, such as a transition's trigger or door, or OBJECT_INVALID for the ground. Convert to object with StringToObject() |
 
 _______________________________________
     ## Material Change Events

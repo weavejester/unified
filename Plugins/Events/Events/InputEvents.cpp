@@ -79,6 +79,9 @@ int32_t HandlePlayerToServerInputWalkToWaypointHook(CNWSMessage *pMessage, CNWSP
     std::string posZ = std::to_string(Utils::PeekMessage<float>(pMessage, offset));
         offset += sizeof(float);
     auto clientPath = Utils::PeekMessage<uint8_t>(pMessage, offset);
+    // After the client path and the move mode, a byte each, comes what was clicked.
+    std::string oidObject = Utils::ObjectIDToString(
+            Utils::PeekMessage<ObjectID>(pMessage, offset + 2 * sizeof(uint8_t)) & 0x7FFFFFFF);
         offset += sizeof(int32_t) + sizeof(int16_t); // Yep
     std::string runToPoint = std::to_string((bool)(Utils::PeekMessage<uint8_t>(pMessage, offset) & 0x10));
 
@@ -88,6 +91,7 @@ int32_t HandlePlayerToServerInputWalkToWaypointHook(CNWSMessage *pMessage, CNWSP
         PushEventData("POS_Y", posY);
         PushEventData("POS_Z", posZ);
         PushEventData("RUN_TO_POINT", runToPoint);
+        PushEventData("OBJECT", oidObject);
 
         return SignalEvent(ev, pPlayer->m_oidNWSObject);
     };
