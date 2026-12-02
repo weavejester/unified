@@ -21,6 +21,8 @@
 | `NWNX_RISENHOLM_CAST_LOSES_SIGHT` | true/false | Default true. A cast stops when its target hides from the caster at any point before the spell is let go, or goes to the target's `CAST_DECOY`. See "A cast stops when its target hides" below. |
 | `NWNX_RISENHOLM_LOG_EFFECT_LOSS` | true/false | Default true. Logs `EFFECT_LOSS` lines when a player character loses its summon effect, has 12 or more timed or permanent effects removed within 2 s net of those applied (so recasts do not count), or has its summon unsummoned, each with the script that asked (a queued `RemoveEffect` is traced back to its caller) and a native backtrace; and when a queued removal event reads a different effect id than the one the script asked to remove (the effect was freed and its memory reused). At most 60 lines a minute. Hooks `CServerAIMaster::AddEventDeltaTime` and `OnEffectRemoved`, `CNWSCreature::EventHandler` and `UnsummonMyself`. |
 | `NWNX_RISENHOLM_LOG_COMBAT_ROUND` | true/false | Logs every combat round start and end, each attack group as it fires, and each schedule kept and restored, with a millisecond clock (`Combat round [ms] <creature>: ...`). For measuring; every creature in combat logs, so leave it off on a live server. |
+| `NWNX_RISENHOLM_FAST_TAG_LOOKUP` | true/false | Default true. Keeps the module's tag table in a hash map instead of the engine's sorted array, which every object created or destroyed had to shift. See "The module's tag table, as a hash map" below. |
+| `NWNX_RISENHOLM_FAST_TAG_LOOKUP_VERIFY` | true/false | Default false. Keeps the engine's table too and logs any answer that differs (`TAGLOOKUP`). For testing only. |
 | `NWNX_RISENHOLM_RPC_PORT` | integer | Port for the RPC listener (see below). Unset or 0 (default): no listener. |
 | `NWNX_RISENHOLM_RPC_SECRET` | string | Shared secret every RPC request must carry, at least 16 characters (`openssl rand -hex 32`). Required: with a port and no secret, or a short one, the listener refuses to start. |
 | `NWNX_RISENHOLM_RPC_BIND` | address | Address the RPC listener binds. Default `127.0.0.1`. In Docker set `0.0.0.0` so another container can reach it, and do not publish the port. |
@@ -496,6 +498,33 @@ in is stored as usual and read by the same pass, so nothing runs at a new point 
 summary is logged each minute the drain took anything in: frames stored (junk the engine discards
 is pumped but not counted), extra pumps, passes, the most in one pass, and how often the budget ran
 out with datagrams still waiting. On unless `NWNX_RISENHOLM_UDP_DRAIN=n`.
+
+### The module's tag table, as a hash map
+
+Not an export: hooks on `CNWSModule::AddObjectToLookupTable`, `RemoveObjectFromLookupTable`,
+`FindObjectByTagOrdinal`, and `FindObjectByTagTypeOrdinal`, which replace them. The engine (8193.37)
+keeps every tagged object in one array of 72-byte entries sorted by tag, and inserts and deletes
+in place, so every object created or destroyed moves every entry after its place along: up to the
+whole table, which held 74,000 entries on the dev module. Measured on dev, 2026-12-02: a waypoint
+whose tag sorts first took 195 us to create and one whose tag sorts last 19 us. Copying an area
+spent about 40% of its time in that move (gdb stack samples), and copying a Scar's areas as a party
+enters was production's most frequent script hitch, 100-310 ms.
+
+The hooks keep each tag's objects in a hash map instead, and the engine's array stays empty. They
+keep what the engine did, read from its disassembly: a tag is cut to 64 characters and compared as
+a C string; a new object goes in front of those already holding its tag, so `GetObjectByTag(sTag,
+0)` is the newest; an empty tag finds nothing through `GetObjectByTag` but is still looked up by
+type (`GetWaypointByTag("")`); and a removal takes the first of the tag's entries for that object.
+Nothing else in the engine reads the array. On dev afterwards, either end of the order cost 17-24
+us, and the same Scar copies took a third of the time (the Docks Scar's three areas 371 to 118 ms,
+the Light Scar 100 to 50 ms).
+
+`NWNX_RISENHOLM_FAST_TAG_LOOKUP=n` leaves the engine's table as it was. For testing,
+`NWNX_RISENHOLM_FAST_TAG_LOOKUP_VERIFY=y` keeps both: every answer is the engine's, the map's is
+compared with it, the whole table is compared every 20,000 changes, and any difference is logged as
+`TAGLOOKUP`. That pays the engine's cost and more, so it is not for a live server. Run on dev
+through module load, 18,000 objects made, retagged, and destroyed, and eight Scar area copies, it
+logged no difference. On unless `NWNX_RISENHOLM_FAST_TAG_LOOKUP=n`.
 
 ### Unpossess refusal guard
 

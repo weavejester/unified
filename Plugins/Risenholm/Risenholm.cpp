@@ -11097,3 +11097,335 @@ static Hooks::Hook s_NetGuardHook = Hooks::HookFunction(&CNetLayer::UpdateStatus
 
         return bRet;
     }, Hooks::Order::Late);
+
+// ---------------------------------------------------------------------------
+// The module's tag table, as a hash map
+// ---------------------------------------------------------------------------
+//
+// The engine keeps every tagged object in one array, CNWSModule::
+// m_aTagLookupTable: a CNWSTagNode per object (the tag in a char[65], then the
+// object id, 72 bytes), sorted by strcmp. AddObjectToLookupTable searches for
+// the first entry not below the tag and inserts there, and
+// RemoveObjectFromLookupTable deletes by index, so each moves every entry
+// after that place along: up to the whole table, for every object created or
+// destroyed. Measured on dev 2026-12-02: a waypoint whose tag sorts first took
+// 195 us to create, one whose tag sorts last 19 us, 300 of each. Stack samples
+// of CopyArea on the Docks Scar's main area (49 creatures, 384 placeables)
+// found 17 of 40 in that memmove, from placeables, creatures' items, and the
+// creatures themselves: about 40% of a copy that froze the server for 220 ms,
+// and prod holds more objects than dev. Entering a multi-area Scar was prod's
+// most frequent script hitch.
+//
+// So the five functions that use the table are replaced by a map from each tag
+// to its objects, and the engine's array is left empty. Read from the 8193.37
+// disassembly: nothing else in the engine touches the array's fields, and
+// FindTagPositionInTable has no caller outside the other four. What they did,
+// all of which this keeps:
+//
+// - Every tag is cut to 64 characters (CExoString::Left(0x40)) and compared as
+//   a C string, by strcmp. A key here is the C string of that cut.
+// - An object goes IN FRONT of those already holding its tag, since the insert
+//   is at the first entry not below it, so GetObjectByTag(sTag, 0) is the one
+//   added most recently. A group here is kept newest LAST, so an add is a push.
+// - FindObjectByTagOrdinal finds nothing for a tag of length 0, and otherwise
+//   the nth of the tag's entries, whether its object still exists or not.
+// - FindObjectByTagTypeOrdinal walks the tag's entries in order, counting only
+//   those whose object exists and is of the type asked. An empty tag is looked
+//   up like any other (GetWaypoint and CNWSTransition::LookupTarget call it).
+// - RemoveObjectFromLookupTable takes out the first of the tag's entries for
+//   the object id, and says whether there was one. It searched on past the
+//   tag's own entries, to the end of the table, but an entry found under
+//   another tag failed its tag check and stayed, so only the tag's own count.
+// - An entry with an empty tag equals a search tag of length 0 only
+//   (CExoString's operator== against an empty C string). A tag starting with
+//   a NUL byte is filed as empty, and finds and removes nothing.
+//
+// NWNX_RISENHOLM_FAST_TAG_LOOKUP=n leaves the engine's table as it was. With
+// NWNX_RISENHOLM_FAST_TAG_LOOKUP_VERIFY=y the engine's table is kept as well,
+// every answer is the engine's, and the map's answer is checked against it,
+// with the whole table compared every 20,000 changes; any difference is
+// logged as TAGLOOKUP. That is for testing: it pays the engine's cost and more.
+namespace TagLookup
+{
+    static_assert(offsetof(CNWSModule, m_aTagLookupTable) == 0x318, "CNWSModule layout changed");
+    static_assert(sizeof(CNWSTagNode) == 0x48, "CNWSTagNode layout changed");
+    static_assert(offsetof(CNWSTagNode, m_oidObjectId) == 0x44, "CNWSTagNode layout changed");
+    static_assert(offsetof(CExoString, m_nStringLength) == 8, "CExoString layout changed");
+    static_assert(offsetof(CGameObject, m_nObjectType) == 0xc, "CGameObject layout changed");
+
+    enum class Mode { Engine, Map, Verify };
+
+    static Mode GetMode()
+    {
+        static const Mode s_eMode = []() -> Mode
+        {
+            const bool bOn = Config::Get<bool>("FAST_TAG_LOOKUP", true);
+            const bool bVerify = bOn && Config::Get<bool>("FAST_TAG_LOOKUP_VERIFY", false);
+            const Mode e = !bOn ? Mode::Engine : bVerify ? Mode::Verify : Mode::Map;
+            LOG_INFO("Module tag table as a hash map: %s",
+                e == Mode::Engine ? "off" : e == Mode::Verify ? "on, checked against the engine's" : "on");
+            return e;
+        }();
+
+        return s_eMode;
+    }
+
+    static const bool s_bModeLogged = (GetMode(), true);
+
+    // Each tag's objects, newest last.
+    static std::unordered_map<std::string, std::vector<ObjectID>> s_Groups;
+    static bool s_bImported = false;
+    static uint32_t s_nChanges = 0;
+    static uint32_t s_nMismatches = 0;
+
+    // The key the engine would file or search a tag under. False when the tag
+    // can match nothing at all: its C string is empty but its length is not.
+    static bool MakeKey(const CExoString *pTag, std::string &sKey)
+    {
+        const CExoString sCut = pTag->Left(64);
+        sKey.assign(sCut.m_sString ? sCut.m_sString : "");
+        return !sKey.empty() || sCut.GetLength() == 0;
+    }
+
+    // Entries made before the hooks were in (none are expected: the hooks go
+    // in as the plugin loads, before the module does).
+    static void Import(CNWSModule *pModule)
+    {
+        if (s_bImported)
+            return;
+
+        s_bImported = true;
+        auto &aTable = pModule->m_aTagLookupTable;
+
+        if (aTable.num <= 0 || !aTable.element)
+            return;
+
+        // The array holds a tag's newest entry first.
+        for (int32_t i = aTable.num - 1; i >= 0; i--)
+            s_Groups[aTable.element[i].m_szTag].push_back(aTable.element[i].m_oidObjectId);
+
+        LOG_INFO("Module tag table: took over %d entries the engine already held", aTable.num);
+
+        if (GetMode() == Mode::Map)
+            aTable.num = 0;
+    }
+
+    static void Add(const CExoString *pTag, ObjectID oid)
+    {
+        std::string sKey;
+        MakeKey(pTag, sKey);
+        s_Groups[sKey].push_back(oid);
+    }
+
+    static BOOL Remove(const CExoString *pTag, ObjectID oid)
+    {
+        std::string sKey;
+        if (!MakeKey(pTag, sKey))
+            return false;
+
+        auto it = s_Groups.find(sKey);
+        if (it == s_Groups.end())
+            return false;
+
+        auto &aGroup = it->second;
+        for (size_t i = aGroup.size(); i-- > 0; )
+        {
+            if (aGroup[i] == oid)
+            {
+                aGroup.erase(aGroup.begin() + i);
+                if (aGroup.empty())
+                    s_Groups.erase(it);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    static ObjectID FindOrdinal(const CExoString *pTag, uint32_t nNth)
+    {
+        if (pTag->GetLength() == 0)
+            return Constants::OBJECT_INVALID;
+
+        std::string sKey;
+        if (!MakeKey(pTag, sKey))
+            return Constants::OBJECT_INVALID;
+
+        auto it = s_Groups.find(sKey);
+        if (it == s_Groups.end() || nNth >= it->second.size())
+            return Constants::OBJECT_INVALID;
+
+        return it->second[it->second.size() - 1 - nNth];
+    }
+
+    static ObjectID FindTypeOrdinal(const CExoString *pTag, int32_t nObjectType, uint32_t nNth)
+    {
+        std::string sKey;
+        if (!MakeKey(pTag, sKey))
+            return Constants::OBJECT_INVALID;
+
+        auto it = s_Groups.find(sKey);
+        if (it == s_Groups.end())
+            return Constants::OBJECT_INVALID;
+
+        const auto &aGroup = it->second;
+        for (size_t i = aGroup.size(); i-- > 0; )
+        {
+            CGameObject *pObject = Utils::GetGameObject(aGroup[i]);
+
+            if (pObject && pObject->m_nObjectType == nObjectType)
+            {
+                if (nNth == 0)
+                    return aGroup[i];
+                nNth--;
+            }
+        }
+
+        return Constants::OBJECT_INVALID;
+    }
+
+    // Verify mode only.
+    static void LogMismatch(const char *sWhat, const CExoString *pTag, uint32_t nArg,
+                            uint32_t nEngine, uint32_t nMap)
+    {
+        s_nMismatches++;
+        if (s_nMismatches <= 100 || s_nMismatches % 1000 == 0)
+        {
+            LOG_WARNING("TAGLOOKUP: %s '%s' (%u) gave %x from the engine and %x from the map, mismatch %u",
+                sWhat, pTag->m_sString ? pTag->m_sString : "", nArg, nEngine, nMap, s_nMismatches);
+        }
+    }
+
+    // Verify mode only: the engine's whole table against the map, group by group.
+    static void CompareAll(CNWSModule *pModule)
+    {
+        const auto &aTable = pModule->m_aTagLookupTable;
+        size_t nMapEntries = 0;
+        for (const auto &group : s_Groups)
+            nMapEntries += group.second.size();
+
+        uint32_t nBadGroups = 0;
+        int32_t i = 0;
+        while (i < aTable.num)
+        {
+            const char *sTag = aTable.element[i].m_szTag;
+            int32_t nEnd = i;
+            while (nEnd < aTable.num && strcmp(aTable.element[nEnd].m_szTag, sTag) == 0)
+                nEnd++;
+
+            auto it = s_Groups.find(sTag);
+            bool bSame = it != s_Groups.end() && it->second.size() == (size_t)(nEnd - i);
+            for (int32_t j = i; bSame && j < nEnd; j++)
+                bSame = it->second[it->second.size() - 1 - (j - i)] == aTable.element[j].m_oidObjectId;
+
+            if (!bSame && ++nBadGroups <= 20)
+            {
+                LOG_WARNING("TAGLOOKUP: tag '%s' holds %d entries in the engine's table and %zu in the map, or in another order",
+                    sTag, nEnd - i, it == s_Groups.end() ? (size_t)0 : it->second.size());
+            }
+
+            i = nEnd;
+        }
+
+        if (nBadGroups || nMapEntries != (size_t)aTable.num)
+        {
+            LOG_WARNING("TAGLOOKUP: table check after %u changes: %d entries in the engine's, %zu in the map, %u tags differ",
+                s_nChanges, aTable.num, nMapEntries, nBadGroups);
+        }
+        else
+        {
+            LOG_INFO("TAGLOOKUP: table check after %u changes: all %d entries and %zu tags agree",
+                s_nChanges, aTable.num, s_Groups.size());
+        }
+    }
+
+    static void Changed(CNWSModule *pModule)
+    {
+        if (++s_nChanges % 20000 == 0)
+            CompareAll(pModule);
+    }
+}
+
+static Hooks::Hook s_TagAddHook = Hooks::HookFunction(&CNWSModule::AddObjectToLookupTable,
+    +[](CNWSModule *pModule, CExoString *pTag, ObjectID oid) -> BOOL
+    {
+        const auto eMode = TagLookup::GetMode();
+
+        if (eMode == TagLookup::Mode::Engine)
+            return s_TagAddHook->CallOriginal<BOOL>(pModule, pTag, oid);
+
+        TagLookup::Import(pModule);
+        TagLookup::Add(pTag, oid);
+
+        if (eMode == TagLookup::Mode::Map)
+            return true;
+
+        BOOL bRet = s_TagAddHook->CallOriginal<BOOL>(pModule, pTag, oid);
+        TagLookup::Changed(pModule);
+        return bRet;
+    }, Hooks::Order::Final);
+
+static Hooks::Hook s_TagRemoveHook = Hooks::HookFunction(&CNWSModule::RemoveObjectFromLookupTable,
+    +[](CNWSModule *pModule, CExoString *pTag, ObjectID oid) -> BOOL
+    {
+        const auto eMode = TagLookup::GetMode();
+
+        if (eMode == TagLookup::Mode::Engine)
+            return s_TagRemoveHook->CallOriginal<BOOL>(pModule, pTag, oid);
+
+        TagLookup::Import(pModule);
+        const BOOL bMap = TagLookup::Remove(pTag, oid);
+
+        if (eMode == TagLookup::Mode::Map)
+            return bMap;
+
+        const BOOL bEngine = s_TagRemoveHook->CallOriginal<BOOL>(pModule, pTag, oid);
+        if (!bEngine != !bMap)
+            TagLookup::LogMismatch("remove", pTag, oid, bEngine, bMap);
+        TagLookup::Changed(pModule);
+        return bEngine;
+    }, Hooks::Order::Final);
+
+static Hooks::Hook s_TagFindHook = Hooks::HookFunction(&CNWSModule::FindObjectByTagOrdinal,
+    +[](CNWSModule *pModule, const CExoString *pTag, uint32_t nNth) -> ObjectID
+    {
+        const auto eMode = TagLookup::GetMode();
+
+        if (eMode == TagLookup::Mode::Engine)
+            return s_TagFindHook->CallOriginal<ObjectID>(pModule, pTag, nNth);
+
+        TagLookup::Import(pModule);
+        const ObjectID oidMap = TagLookup::FindOrdinal(pTag, nNth);
+
+        if (eMode == TagLookup::Mode::Map)
+            return oidMap;
+
+        // The engine reads outside its array for an ordinal this large.
+        if (nNth >= 0x10000000)
+            return oidMap;
+
+        const ObjectID oidEngine = s_TagFindHook->CallOriginal<ObjectID>(pModule, pTag, nNth);
+        if (oidEngine != oidMap)
+            TagLookup::LogMismatch("find", pTag, nNth, oidEngine, oidMap);
+        return oidEngine;
+    }, Hooks::Order::Final);
+
+static Hooks::Hook s_TagFindTypeHook = Hooks::HookFunction(&CNWSModule::FindObjectByTagTypeOrdinal,
+    +[](CNWSModule *pModule, const CExoString *pTag, int32_t nObjectType, uint32_t nNth) -> ObjectID
+    {
+        const auto eMode = TagLookup::GetMode();
+
+        if (eMode == TagLookup::Mode::Engine)
+            return s_TagFindTypeHook->CallOriginal<ObjectID>(pModule, pTag, nObjectType, nNth);
+
+        TagLookup::Import(pModule);
+        const ObjectID oidMap = TagLookup::FindTypeOrdinal(pTag, nObjectType, nNth);
+
+        if (eMode == TagLookup::Mode::Map)
+            return oidMap;
+
+        const ObjectID oidEngine = s_TagFindTypeHook->CallOriginal<ObjectID>(pModule, pTag, nObjectType, nNth);
+        if (oidEngine != oidMap)
+            TagLookup::LogMismatch("find by type", pTag, nNth, oidEngine, oidMap);
+        return oidEngine;
+    }, Hooks::Order::Final);
