@@ -130,6 +130,10 @@ pause shortened by the cut, since the engine sizes both from the uncut action. A
 finds a round already running starts none, as the engine does. Hooks
 `CNWSCreature::AIActionItemCastSpell` and `CNWSCombatRound::StartCombatRoundCast`.
 
+A grenade (base item 81) otherwise has that wait swapped for a 0.25 s one as its use is queued, so
+that grenades go one after another. A marked grenade keeps it, or the next use would start inside
+the 3 s round: queued gadgets went 1.75 s apart, three to a round, on dev.
+
 ### CreateAfterimage
 
 `NWNX_Risenholm_PrepareAfterimage(oCreature)` serialises a creature once for a batch of clones and `NWNX_Risenholm_ReleaseAfterimage()` drops that snapshot; `NWNX_Risenholm_CreateAfterimage(oCreature, lLocation, nFaction, fAnimationSpeed)` clones a creature natively for the afterimage attacks: the action queue, combat round, and equipment are copied; the backpack, local variables, and stealth mode are not; of the creature's effects and its items' properties only the ones that decide how it looks (visual effects and polymorph) are kept, and no area-of-effect effect ever is, since loading one whose aura is gone makes a new aura. The clone is drawn with the creature's own head, not one set by `SetDisplayedHead`, and has no `DISABLE_COMBAT_SHUFFLE` local: the caller sets both. It comes back plot, unusable, unlootable, non-PC, at full hit points, in engine faction `nFaction`, tagged with the `IS_SET_PIECE` and `IS_VFX` locals, with `VFX_DUR_INVISIBILITY`, a permanent 100% miss chance, a permanent cutscene ghost, and animation speed `fAnimationSpeed` already applied. Replaces the `ObjectToJson`/`JsonToObject` path, which serialised the whole inventory only to discard it.

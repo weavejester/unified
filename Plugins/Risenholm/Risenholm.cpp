@@ -79,6 +79,11 @@
 using namespace NWNXLib;
 using namespace NWNXLib::API;
 
+// The item local that marks a use quickened ("Quickened item uses", below).
+// Up here, outside the namespace, because the grenade wait swap inside it
+// reads it too.
+static CExoString s_sQuickenedUse = "QUICKENED_USE";
+
 
 namespace Risenholm
 {
@@ -2774,7 +2779,16 @@ static Hooks::Hook s_AddItemCastSpellActionsHook = Hooks::HookFunction(&CNWSCrea
             if (GetIsWornItemDormant(pItem))
                 return false;
 
-            s_AddItemCastSpellGrenadeAction = pItem->m_nBaseItem == Constants::BaseItem::Grenade;
+            // A grenade's wait for the end of the round (action 16) is swapped
+            // for a quarter-second wait in the AddAction hook below (a 2021
+            // tweak), so that grenades go one after another. Not for a use the
+            // module marks quickened (the Gadgeteer's gadgets, since
+            // 2026-12-02): that wait is the very one that holds the next use
+            // back through a quickened use's 3 s round. Without it the next
+            // use started a quarter second after the last ended, inside that
+            // round: queued gadgets went 1.75 s apart on dev, three to a round.
+            s_AddItemCastSpellGrenadeAction = pItem->m_nBaseItem == Constants::BaseItem::Grenade &&
+                                              !pItem->m_ScriptVars.GetInt(s_sQuickenedUse);
             auto retVal = s_AddItemCastSpellActionsHook->CallOriginal<int32_t>(thisPtr, oidItemUsed, nActivePropertyIndex,
                                                                                nSubPropertyIndex, vTargetLocation, oidTarget, bAreaTarget, bDecrementCharges);
             s_AddItemCastSpellGrenadeAction = false;
@@ -5057,8 +5071,12 @@ static Hooks::Hook s_CastCutsRoundCastHook = Hooks::HookFunction(&CNWSCreature::
 // Only a first call that starts a round changes the round; one that finds a
 // round running (an attack round left uncut, for a creature without
 // NWNX_RISENHOLM_CAST_CUTS_ROUND) runs inside it, as the engine does then.
+//
+// A marked grenade keeps the wait AddItemCastSpellActions queues ahead of it,
+// which the grenade swap otherwise turns into a quarter second (its hook, by
+// AddItemCastSpellActions): that wait is what holds the next use back through
+// this round. s_sQuickenedUse is defined at the top of the file.
 
-static CExoString s_sQuickenedUse = "QUICKENED_USE";
 static constexpr int32_t QUICK_SCROLL_READ_CUT = 1500;
 static constexpr uint32_t BASE_ITEM_SCROLL_DELETED = 54;
 static constexpr uint32_t BASE_ITEM_SPELLSCROLL = 75;
