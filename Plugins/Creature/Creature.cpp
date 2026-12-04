@@ -188,7 +188,14 @@ NWNX_EXPORT ArgumentStack GetFeatGrantLevel(ArgumentStack&& args)
         ASSERT_OR_THROW(feat <= Constants::Feat::MAX);
         const auto uFeat = static_cast<uint16_t>(feat);
 
-        for (int32_t i = 0; i < pCreature->m_pStats->GetLevel(); i++)
+        // Bounded by the list as well as the level: a creature made from a
+        // blueprint has one level stats entry whatever its level, and the
+        // slots past num are garbage, not null, so the assert below never
+        // caught it. Reading one crashed the Risenholm server (2026-12-04).
+        const int32_t nLevels = std::min<int32_t>(pCreature->m_pStats->GetLevel(),
+                                                  pCreature->m_pStats->m_lstLevelStats.num);
+
+        for (int32_t i = 0; i < nLevels; i++)
         {
             auto* pLevelStats = pCreature->m_pStats->m_lstLevelStats.element[i];
             ASSERT_OR_THROW(pLevelStats);
