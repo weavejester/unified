@@ -1137,6 +1137,58 @@ NWNX_EXPORT ArgumentStack TrimAILists(ArgumentStack&&)
 }
 
 
+// Hard control opens a target to Sneak Attack (2026-12-03): Confusion, Fear,
+// Turning, Daze, Stun, Paralysis, Sleep, Petrification, and cutscene paralysis.
+// Charm and Domination are left out on purpose. The engine knows none of the
+// first four as flat-footed: Fear's SetState handler applies only -2 to saves
+// and its icon, and Daze and Confusion change no AI state either (read from
+// OnApplySetStateInternal's disassembly, 8193.37). Fear also stops a creature
+// being flanked, since it runs off with nothing targeted, so a feared enemy
+// could only be Sneak Attacked from stealth.
+//
+// The rule is for Sneak Attack alone. GetFlatFooted also takes a target's Dex
+// out of its AC, blocks Deflect Arrows and Defensive Roll, and opens Death
+// Attack, none of which these effects should change, so this only applies
+// while the attack roll below is inside ResolveSneakAttack, its one caller.
+// The states are SetState's own numbers, as pw_mod_effect.nss's
+// NWNX_EFFECT_SETSTATE_* constants have them.
+static bool s_bResolvingSneakAttack = false;
+
+static bool RH_GetIsUnderSneakOpeningControl(CNWSCreature *pCreature)
+{
+    auto &effects = pCreature->m_appliedEffects;
+
+    for (int32_t i = 0; i < effects.num; i++)
+    {
+        auto *pEffect = effects.element[i];
+
+        if (!pEffect) continue;
+
+        // Sorted ascending by type, as RH_HasMovementLimitEffect relies on.
+        if (pEffect->m_nType > Constants::EffectTrueType::SetState) break;
+
+        // An effect RemoveEffect has queued for removal is no longer exposed,
+        // and no longer seen by scripts, so it should not count here either.
+        if (pEffect->m_nType != Constants::EffectTrueType::SetState || !pEffect->m_bExpose)
+            continue;
+
+        switch (pEffect->GetInteger(0))
+        {
+            case 2:  // Confused
+            case 3:  // Frightened
+            case 4:  // Turned
+            case 5:  // Dazed
+            case 6:  // Stunned
+            case 8:  // Held (Paralysis)
+            case 9:  // Sleep
+            case 15: // Petrified
+            case 20: // Cutscene paralysis
+                return true;
+        }
+    }
+
+    return false;
+}
 
 static Hooks::Hook s_GetFlatFootedHook = Hooks::HookFunction(&CNWSCreature::GetFlatFooted,
     +[](CNWSCreature *pCreature) -> int32_t
@@ -1162,6 +1214,11 @@ static Hooks::Hook s_GetFlatFootedHook = Hooks::HookFunction(&CNWSCreature::GetF
         if (pCreature->GetBlind() || pCreature->m_nState == 6/*Stunned*/ ||
             (!IsAIState(Constants::AIState::CanUseLegs) && !IsAIState(Constants::AIState::CanUseHands)) ||
             (pCreature->m_nAnimation == Constants::Animation::KnockdownFront || pCreature->m_nAnimation == Constants::Animation::KnockdownButt))
+            return true;
+
+        // After Uncanny Reflex and the local, which already shield a creature
+        // from paralysis and the rest above.
+        if (s_bResolvingSneakAttack && RH_GetIsUnderSneakOpeningControl(pCreature))
             return true;
 
         return false;
@@ -1334,7 +1391,11 @@ static Hooks::Hook s_ResolveAttackRollHook = Hooks::HookFunction(&CNWSCreature::
 
         if (pCreature)
         {
+            // Hard control counts as flat-footed for this call only (see
+            // RH_GetIsUnderSneakOpeningControl).
+            s_bResolvingSneakAttack = true;
             pThis->ResolveSneakAttack(pCreature);
+            s_bResolvingSneakAttack = false;
             pThis->ResolveDeathAttack(pCreature);
         }
         // RISENHOLM MODIFICATION: Sneak/Death Attack Placeables
