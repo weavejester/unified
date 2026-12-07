@@ -11540,9 +11540,12 @@ static Hooks::Hook s_TagFindTypeHook = Hooks::HookFunction(&CNWSModule::FindObje
 //     is current (one is made for a node filed under none); a result other than 1 ends the
 //     action and unfiles the node, and so does CNWSCreature::ClearAction.
 //   - Impact posted: the outermost CNWSObject::SpellCastAndImpact made inside the caster's
-//     own cast action, of the spell it casts, with no item, is the cast's own. NWNX_Events'
-//     cast events run inside that call, so an item cast a script makes from them
-//     (Doublecast's) comes deeper, and is not taken for it. The SpellImpact event it posts
+//     own cast action, of the spell it casts, with no item, is the cast's own. Any other (an
+//     item's, or one a script brings about inside a cast's events, which come deeper than
+//     the cast's own) pushes an empty frame, so its cast events read no cast's data.
+//     NWNX_Creature_DoItemCastSpell (Doublecast's, from pw_mod_spafter) goes through none of
+//     these hooks: it posts an ItemOnHitSpellImpact, whose script runs later outside any cast
+//     and reads "" (seen on dev 2026-12-07). The SpellImpact event it posts
 //     through CServerAIMaster::AddEventDeltaTime is filed under the cast by the script data
 //     the event carries. Any other SpellImpact posted unfiles its pointer, so a freed one
 //     the allocator hands out again never brings a stale cast with it.
@@ -11568,12 +11571,14 @@ namespace CastData
     };
     using EntryPtr = std::shared_ptr<Entry>;
 
-    enum class Stage { Queue, Cast, Script };
+    // Other: a spell cast and impact that is not a followed cast's own (an item cast, or one a
+    // script makes from inside another cast's events), whose events read no cast's data.
+    enum class Stage { Queue, Cast, Script, Other };
 
     struct Frame
     {
         Stage eStage;
-        EntryPtr pEntry;        // null only for an impact whose cast was not followed
+        EntryPtr pEntry;        // null for a stage no followed cast is in
     };
 
     static bool GetEnabled()
@@ -11769,6 +11774,8 @@ static Hooks::Hook s_CastDataImpactHook = Hooks::HookFunction(&CNWSObject::Spell
 
         using namespace CastData;
 
+        bool bOwn = false;
+
         if (s_nImpactDepth == 0)
         {
             s_pImpactPending.reset();
@@ -11779,12 +11786,21 @@ static Hooks::Hook s_CastDataImpactHook = Hooks::HookFunction(&CNWSObject::Spell
                 oidItem == Constants::OBJECT_INVALID)
             {
                 s_pImpactPending = pFrame->pEntry;
+                bOwn = true;
             }
         }
+
+        // Any other is no cast's: its NWNX_ON_CAST_SPELL events, run inside this call, must not
+        // read a cast whose events it was made inside.
+        if (!bOwn)
+            s_Stack.push_back({Stage::Other, nullptr});
 
         s_nImpactDepth++;
         CallOriginal();
         s_nImpactDepth--;
+
+        if (!bOwn)
+            s_Stack.pop_back();
 
         if (s_nImpactDepth == 0)
             s_pImpactPending.reset();

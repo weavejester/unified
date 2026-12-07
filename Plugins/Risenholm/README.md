@@ -463,8 +463,10 @@ the outermost `SpellCastAndImpact` made inside the caster's own cast action, of 
 item (whose `SpellImpact` event `AddEventDeltaTime` files by the script data it carries), and
 `CNWSCreature::EventHandler` for that event, which runs the script inline. Each stage pushes the
 cast onto a stack and pops it after, so a script that queues another cast, or an event run
-inside another's, reads its own. An item cast a script makes from the cast's events (Doublecast)
-runs deeper than the cast's own `SpellCastAndImpact`, and is not taken for it.
+inside another's, reads its own. Every other `SpellCastAndImpact` (an item's, or one brought
+about inside a cast's events) pushes an empty frame, so its cast events read `""`.
+`NWNX_Creature_DoItemCastSpell` (Doublecast's) goes through none of these hooks: it posts an
+`ItemOnHitSpellImpact`, whose script runs later outside any cast and reads `""`.
 
 A cast queued inside another cast's input event, by the same creature and with no data of its
 own, takes that cast's: it is a script putting another cast in its place, as a Polarized
