@@ -55,6 +55,7 @@
 #include "API/C2DA.hpp"
 #include "API/CNWLevelStats.hpp"
 #include "API/CWorldTimer.hpp"
+#include "API/CServerAIEventNode.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -11508,6 +11509,249 @@ static Hooks::Hook s_TagFindTypeHook = Hooks::HookFunction(&CNWSModule::FindObje
             TagLookup::LogMismatch("find by type", pTag, nNth, oidEngine, oidMap);
         return oidEngine;
     }, Hooks::Order::Final);
+
+
+// ---------------------------------------------------------------------------
+// The AI event queue: events due now placed without walking the queue
+// ---------------------------------------------------------------------------
+//
+// CServerAIMaster keeps every pending event in m_lEventQueue, a linked list
+// sorted by world time: a script's SignalEvent, AssignCommand, and
+// DelayCommand, an OnConversation for each creature that hears a shout, what a
+// destroyed creature sends each creature that perceived it, and the rest.
+// Read from the 8193.37 disassembly:
+//
+// - AddEventDeltaTime gives an event with a delay to AddEventAbsoluteTimeViaTail,
+//   which walks back from the tail and puts it after the last event earlier
+//   than it. An event due now goes to AddEventAbsoluteTime, which walks from
+//   the head and puts it in front of the first event later than it
+//   (CWorldTimer::CompareWorldTimes == 1), so events due at one moment keep
+//   the order they were queued in, and each new one walks past every one
+//   already queued for that moment.
+// - Events leave the list only from its head, in GetPendingEvent (UpdateState's
+//   dispatch loop) and ClearEventQueue. No other engine function removes from
+//   it (every RemoveHead, RemoveTail, and Remove call site checked), and no
+//   other plugin touches it.
+//
+// UpdateState dispatches until nothing due is left, and what it runs queues
+// more, so a frame that queues thousands of events at once is quadratic.
+// Caught in gdb on dev, 2026-12-07: 60 of 200 creatures hit by one spell, each
+// shouting to all 200 and each answer signalling its AI, froze the server for
+// 3.7 s, and destroying 200 creatures that had seen each other (an event to
+// every perceiver of each) froze it for 12.6 s, nearly all of both in
+// AddEventAbsoluteTime's walk. On production the same Temple Defense horde
+// froze everyone for 1 to 5 s at a time.
+//
+// The hook places an event exactly where AddEventAbsoluteTime would, without
+// that walk:
+//
+// - If the last event it placed is still queued and due at the same moment,
+//   and the one after it is later, the new one goes straight after it. That is
+//   every event of a burst but the first. The last event is forgotten before
+//   GetPendingEvent or ClearEventQueue takes it off the head, so its node is
+//   never read once freed.
+// - Otherwise it walks from both ends at once, for the first event later than
+//   the new one from the head or the last one not later from the tail. In a
+//   sorted list that is one place, found in the fewer steps.
+//
+// NWNX_RISENHOLM_FAST_EVENT_QUEUE=n leaves the engine's walk as it was. With
+// NWNX_RISENHOLM_FAST_EVENT_QUEUE_VERIFY=y every event is placed where the
+// engine's walk puts it, and the place the hook would have used is checked
+// against it; any difference is logged as EVENTQUEUE. That pays the engine's
+// cost, so it is for testing.
+namespace EventQueue
+{
+    static_assert(offsetof(CServerAIMaster, m_lEventQueue) == 0x80, "CServerAIMaster layout changed");
+    static_assert(sizeof(CServerAIEventNode) == 0x20, "CServerAIEventNode layout changed");
+    static_assert(offsetof(CServerAIEventNode, m_pEventData) == 0x18, "CServerAIEventNode layout changed");
+
+    enum class Mode { Engine, Fast, Verify };
+
+    static Mode GetMode()
+    {
+        static const Mode s_eMode = []() -> Mode
+        {
+            const bool bOn = Config::Get<bool>("FAST_EVENT_QUEUE", true);
+            const bool bVerify = bOn && Config::Get<bool>("FAST_EVENT_QUEUE_VERIFY", false);
+            const Mode e = !bOn ? Mode::Engine : bVerify ? Mode::Verify : Mode::Fast;
+            LOG_INFO("AI event queue, events due now placed without a walk: %s",
+                e == Mode::Engine ? "off" : e == Mode::Verify ? "on, checked against the engine's walk" : "on");
+            return e;
+        }();
+
+        return s_eMode;
+    }
+
+    static const bool s_bModeLogged = (GetMode(), true);
+
+    // The node of the last event placed here, while it is still in the queue.
+    static CExoLinkedListNode *s_pLast = nullptr;
+
+    // For the summary: a minute's events, how many went straight after the
+    // last, and the longest walk.
+    static uint32_t s_nPlaced = 0;
+    static uint32_t s_nAfterLast = 0;
+    static uint32_t s_nLongestWalk = 0;
+    static uint32_t s_nLongestQueue = 0;
+    static uint32_t s_nMismatches = 0;
+    static std::chrono::steady_clock::time_point s_tSummary = std::chrono::steady_clock::now();
+
+    static int32_t Compare(CWorldTimer *pTimer, CExoLinkedListNode *pNode, uint32_t nDay, uint32_t nTime)
+    {
+        const auto *pEvent = static_cast<CServerAIEventNode*>(pNode->pObject);
+        return pTimer->CompareWorldTimes(pEvent->m_nCalendarDay, pEvent->m_nTimeOfDay, nDay, nTime);
+    }
+
+    // Where AddEventAbsoluteTime puts it: in front of the first event later
+    // than it, or at the tail (nullptr).
+    static CExoLinkedListNode *EnginePlace(CExoLinkedListInternal *pList, CWorldTimer *pTimer,
+        uint32_t nDay, uint32_t nTime)
+    {
+        for (auto *pNode = pList->pHead; pNode; pNode = pNode->pNext)
+        {
+            if (Compare(pTimer, pNode, nDay, nTime) == 1)
+                return pNode;
+        }
+
+        return nullptr;
+    }
+
+    // The same place, found straight after the last event placed (bAfterLast)
+    // or from both ends at once, nSteps steps each way.
+    static CExoLinkedListNode *FastPlace(CExoLinkedListInternal *pList, CWorldTimer *pTimer,
+        uint32_t nDay, uint32_t nTime, bool &bAfterLast, uint32_t &nSteps)
+    {
+        nSteps = 0;
+        bAfterLast = s_pLast && Compare(pTimer, s_pLast, nDay, nTime) == 0 &&
+            (!s_pLast->pNext || Compare(pTimer, s_pLast->pNext, nDay, nTime) == 1);
+
+        if (bAfterLast)
+            return s_pLast->pNext;
+
+        auto *pFront = pList->pHead;
+        auto *pBack = pList->pTail;
+
+        while (pFront && pBack)
+        {
+            if (Compare(pTimer, pFront, nDay, nTime) == 1)
+                return pFront;
+
+            if (Compare(pTimer, pBack, nDay, nTime) != 1)
+                return pBack->pNext;
+
+            pFront = pFront->pNext;
+            pBack = pBack->pPrev;
+            ++nSteps;
+        }
+
+        // An empty list, or (not in a sorted one) a walk off an end: the tail
+        // as the engine's walk ends, or the head when every event is later.
+        return pFront ? pList->pHead : nullptr;
+    }
+
+    static void Summarise(CExoLinkedListInternal *pList)
+    {
+        s_nLongestQueue = std::max(s_nLongestQueue, pList->m_nCount);
+
+        const auto tNow = std::chrono::steady_clock::now();
+        if (tNow - s_tSummary < std::chrono::seconds(60))
+            return;
+
+        // Only a minute in which the hook mattered: a burst it walked through
+        // or skipped, rather than the few steps of an ordinary event.
+        if (s_nLongestWalk >= 1000 || s_nAfterLast >= 10000)
+        {
+            LOG_INFO("Event queue: last 60 s, %u events due now placed, %u straight after the last, longest walk %u steps, queue up to %u%s",
+                s_nPlaced, s_nAfterLast, s_nLongestWalk, s_nLongestQueue,
+                s_nMismatches ? ", PLACES DIFFERED FROM THE ENGINE'S (EVENTQUEUE)" : "");
+        }
+
+        s_tSummary = tNow;
+        s_nPlaced = s_nAfterLast = s_nLongestWalk = s_nLongestQueue = 0;
+    }
+
+    static BOOL Add(CServerAIMaster *pThis, uint32_t nDay, uint32_t nTime, ObjectID oidCaller, ObjectID oidObject,
+        uint32_t nEventId, void *pEventData, bool bVerify)
+    {
+        auto *pList = pThis->m_lEventQueue.m_pcExoLinkedListInternal;
+        auto *pTimer = pThis->m_pExoAppInternal->m_pWorldTimer;
+
+        // As the engine builds it, freed by GetPendingEvent with a sized delete of 0x20.
+        auto *pEvent = new CServerAIEventNode;
+        pEvent->m_nCalendarDay = nDay;
+        pEvent->m_nTimeOfDay = nTime;
+        pEvent->m_nCallerObjectId = oidCaller;
+        pEvent->m_nObjectId = oidObject;
+        pEvent->m_nEventId = nEventId;
+        pEvent->m_pEventData = pEventData;
+
+        bool bAfterLast;
+        uint32_t nSteps;
+        auto *pBefore = FastPlace(pList, pTimer, nDay, nTime, bAfterLast, nSteps);
+
+        if (bVerify)
+        {
+            auto *pEngine = EnginePlace(pList, pTimer, nDay, nTime);
+
+            if (pEngine != pBefore)
+            {
+                if (++s_nMismatches <= 50)
+                {
+                    LOG_WARNING("EVENTQUEUE: event %u for %x due %u/%u placed where the engine's walk puts it, not before %p (%s), in a queue of %u",
+                        nEventId, oidObject, nDay, nTime, (void*)pBefore,
+                        bAfterLast ? "after the last" : "walked", pList->m_nCount);
+                }
+                pBefore = pEngine;
+            }
+        }
+
+        if (pBefore)
+            pList->AddBefore(pEvent, pBefore);
+        else
+            pList->AddTail(pEvent);
+
+        // The new node, found by its place rather than AddBefore's return.
+        s_pLast = pBefore ? pBefore->pPrev : pList->pTail;
+
+        ++s_nPlaced;
+        s_nAfterLast += bAfterLast;
+        s_nLongestWalk = std::max(s_nLongestWalk, nSteps);
+        Summarise(pList);
+
+        return true;
+    }
+}
+
+static Hooks::Hook s_EventQueueAddHook = Hooks::HookFunction(&CServerAIMaster::AddEventAbsoluteTime,
+    +[](CServerAIMaster *pThis, uint32_t nDay, uint32_t nTime, OBJECT_ID oidCaller, OBJECT_ID oidObject,
+        uint32_t nEventId, void *pEventData) -> BOOL
+    {
+        const auto eMode = EventQueue::GetMode();
+
+        if (eMode == EventQueue::Mode::Engine)
+            return s_EventQueueAddHook->CallOriginal<BOOL>(pThis, nDay, nTime, oidCaller, oidObject, nEventId, pEventData);
+
+        return EventQueue::Add(pThis, nDay, nTime, oidCaller, oidObject, nEventId, pEventData,
+            eMode == EventQueue::Mode::Verify);
+    }, Hooks::Order::Final);
+
+// The only two places an event leaves the queue, both from its head.
+static Hooks::Hook s_EventQueuePendingHook = Hooks::HookFunction(&CServerAIMaster::GetPendingEvent,
+    +[](CServerAIMaster *pThis, uint32_t *pDay, uint32_t *pTime, OBJECT_ID *pCaller, OBJECT_ID *pObject,
+        uint32_t *pEventId, void **ppEventData) -> BOOL
+    {
+        if (EventQueue::s_pLast && EventQueue::s_pLast == pThis->m_lEventQueue.m_pcExoLinkedListInternal->pHead)
+            EventQueue::s_pLast = nullptr;
+
+        return s_EventQueuePendingHook->CallOriginal<BOOL>(pThis, pDay, pTime, pCaller, pObject, pEventId, ppEventData);
+    }, Hooks::Order::Earliest);
+
+static Hooks::Hook s_EventQueueClearHook = Hooks::HookFunction(&CServerAIMaster::ClearEventQueue,
+    +[](CServerAIMaster *pThis) -> void
+    {
+        EventQueue::s_pLast = nullptr;
+        s_EventQueueClearHook->CallOriginal<void>(pThis);
+    }, Hooks::Order::Earliest);
 
 
 // RISENHOLM MODIFICATION: cast data, carried with a spell cast to its script.

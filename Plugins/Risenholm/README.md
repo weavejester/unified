@@ -24,6 +24,8 @@
 | `NWNX_RISENHOLM_LOG_COMBAT_ROUND` | true/false | Logs every combat round start and end, each attack group as it fires, and each schedule kept and restored, with a millisecond clock (`Combat round [ms] <creature>: ...`). For measuring; every creature in combat logs, so leave it off on a live server. |
 | `NWNX_RISENHOLM_FAST_TAG_LOOKUP` | true/false | Default true. Keeps the module's tag table in a hash map instead of the engine's sorted array, which every object created or destroyed had to shift. See "The module's tag table, as a hash map" below. |
 | `NWNX_RISENHOLM_FAST_TAG_LOOKUP_VERIFY` | true/false | Default false. Keeps the engine's table too and logs any answer that differs (`TAGLOOKUP`). For testing only. |
+| `NWNX_RISENHOLM_FAST_EVENT_QUEUE` | true/false | Default true. Puts each event due now in the AI event queue where the engine would without walking the queue to find the place. See "The AI event queue, without the walk" below. |
+| `NWNX_RISENHOLM_FAST_EVENT_QUEUE_VERIFY` | true/false | Default false. Places every event where the engine's walk puts it and logs any place the hook would have chosen differently (`EVENTQUEUE`). For testing only. |
 | `NWNX_RISENHOLM_RPC_PORT` | integer | Port for the RPC listener (see below). Unset or 0 (default): no listener. |
 | `NWNX_RISENHOLM_RPC_SECRET` | string | Shared secret every RPC request must carry, at least 16 characters (`openssl rand -hex 32`). Required: with a port and no secret, or a short one, the listener refuses to start. |
 | `NWNX_RISENHOLM_RPC_BIND` | address | Address the RPC listener binds. Default `127.0.0.1`. In Docker set `0.0.0.0` so another container can reach it, and do not publish the port. |
@@ -568,6 +570,37 @@ compared with it, the whole table is compared every 20,000 changes, and any diff
 `TAGLOOKUP`. That pays the engine's cost and more, so it is not for a live server. Run on dev
 through module load, 18,000 objects made, retagged, and destroyed, and eight Scar area copies, it
 logged no difference. On unless `NWNX_RISENHOLM_FAST_TAG_LOOKUP=n`.
+
+### The AI event queue, without the walk
+
+Not an export: hooks on `CServerAIMaster::AddEventAbsoluteTime`, which they replace, and on
+`GetPendingEvent` and `ClearEventQueue`. The engine (8193.37) keeps every pending event in one
+linked list sorted by world time: each `SignalEvent`, `AssignCommand`, and `DelayCommand`, an
+OnConversation for every creature that hears a shout, what a destroyed creature sends each
+creature that perceived it, and the rest. An event due now is put in front of the first event
+later than it by walking from the head, so it walks past every event already queued for that
+moment. A frame that queues thousands at once is quadratic. Caught in gdb on dev, 2026-12-07: 60
+of 200 creatures hit by one spell, each shouting to the rest, froze the server for 3.7 s, and
+destroying 200 creatures that had seen each other froze it for 12.6 s, nearly all of it in that
+walk. On production a Temple Defense horde froze everyone for 1 to 5 s at a time.
+
+The hook puts every event exactly where the engine would. When the last event it placed is still
+queued and due at the same moment, and the next is later, the new one goes straight after it:
+every event of a burst but the first. Otherwise it walks from both ends at once, which in a
+sorted list finds the same place in the fewer steps. Events leave the queue only from its head,
+through `GetPendingEvent` and `ClearEventQueue` (every engine call site that removes from a
+linked list was checked), and the last event is forgotten before either takes it off, so its node
+is never read once freed. On dev afterwards the same burst took 1.8 s (150 ms with the module's
+own shout fix), and the same 200 destroyed no longer showed.
+
+A summary is logged each minute in which the hook placed 10,000 events straight after the last or
+walked 1,000 steps for one: events placed, how many went straight after the last, the longest walk,
+and the longest the queue grew. `NWNX_RISENHOLM_FAST_EVENT_QUEUE=n` leaves the engine's walk as it
+was. For testing, `NWNX_RISENHOLM_FAST_EVENT_QUEUE_VERIFY=y` places every event where the engine's
+walk puts it and checks the hook's place against it, logging any difference as `EVENTQUEUE`. That
+pays the engine's cost, so it is not for a live server. Run on dev through module load, two shout
+bursts of 60 in 200, and two destroys of 200, it checked about 266,000 events and logged no
+difference. On unless `NWNX_RISENHOLM_FAST_EVENT_QUEUE=n`.
 
 ### Unpossess refusal guard
 
