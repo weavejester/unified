@@ -11508,3 +11508,418 @@ static Hooks::Hook s_TagFindTypeHook = Hooks::HookFunction(&CNWSModule::FindObje
             TagLookup::LogMismatch("find by type", pTag, nNth, oidEngine, oidMap);
         return oidEngine;
     }, Hooks::Order::Final);
+
+
+// RISENHOLM MODIFICATION: cast data, carried with a spell cast to its script.
+//
+// NWNX_Risenholm_AddCastSpellActions queues a cast as NWNX_Creature_AddCastSpellActions
+// does, with a string of the module's (JSON by convention) that goes with that cast and no
+// other. NWNX_Risenholm_GetCastData reads it back wherever the cast is being dealt with:
+// its input event (NWNX_ON_INPUT_CAST_SPELL), anything run while its action casts
+// (NWNX_ON_DECREMENT_SPELL_COUNT, NWNX_ON_CAST_SPELL), and the spell's own script, with
+// whatever that runs through ExecuteScript (the spellhook). NWNX_Risenholm_SetCastData
+// changes it from any of those, for the stages after.
+//
+// Nothing the engine keeps was this cast's in all of those places. The module's scripted
+// casts went in as class 255 with facts hidden in other fields: the cast class in metamagic
+// bits, a free cast in the domain level, or a counted mark on the caster that a later
+// script took off. In the spell's script even the hidden fields are not the cast's own:
+// the engine runs the script on an AIMasterEvent::SpellImpact posted for after the
+// projectile's flight, and for it puts back the cast's spell, target, position, item, and
+// feat on the caster (CNWSCreature::EventHandler, 8193.37 @ 0x4807a3), but not its domain
+// level, class, or metamagic, which a cast begun since has overwritten.
+//
+// The data follows the cast through four stages:
+//   - Queued: CNWSCreature::AddCastSpellActions. Every cast queued is given an entry, with
+//     data or none, and each new cast action it adds is filed under it. This hook wraps
+//     NWNX_Events' (Earliest against its Early), so the input event runs inside it and
+//     reads the entry. A cast queued inside another's input event, by the same creature
+//     and with no data of its own, takes that cast's: that is a script putting another
+//     cast in its place, as pw_mod_inp_sp_b's Polarized re-queue does.
+//   - Cast: CNWSCreature::AIActionCastSpell, every frame of the action. Its node's entry
+//     is current (one is made for a node filed under none); a result other than 1 ends the
+//     action and unfiles the node, and so does CNWSCreature::ClearAction.
+//   - Impact posted: the outermost CNWSObject::SpellCastAndImpact made inside the caster's
+//     own cast action, of the spell it casts, with no item, is the cast's own. NWNX_Events'
+//     cast events run inside that call, so an item cast a script makes from them
+//     (Doublecast's) comes deeper, and is not taken for it. The SpellImpact event it posts
+//     through CServerAIMaster::AddEventDeltaTime is filed under the cast by the script data
+//     the event carries. Any other SpellImpact posted unfiles its pointer, so a freed one
+//     the allocator hands out again never brings a stale cast with it.
+//   - Script: CNWSCreature::EventHandler for that event, which runs the spell's script
+//     inline (RunScript @ 0x4808fc). The entry is current while it runs, then dropped.
+// Each stage pushes the cast it is about onto a stack and pops it after, so a script that
+// queues another cast, or an event run inside another's, reads its own.
+//
+// Not covered: casts by placeables and doors (their own AIActionCastSpell and
+// EventHandler), item casts (AIActionItemCastSpell, NWNX_Creature_DoItemCastSpell), and
+// the scripts of an area of effect a spell leaves, which run later on the AoE object.
+// NWNX_Risenholm_GetCastData gives "" there.
+//
+// NWNX_RISENHOLM_CAST_DATA=n leaves every hook to the engine, and GetCastData gives "".
+namespace CastData
+{
+    struct Entry
+    {
+        ObjectID oidCaster;
+        int32_t nSpellId;       // as queued: a node found casting another spell is not this cast
+        uint64_t nSerial;       // later entries have larger ones
+        std::string sData;
+    };
+    using EntryPtr = std::shared_ptr<Entry>;
+
+    enum class Stage { Queue, Cast, Script };
+
+    struct Frame
+    {
+        Stage eStage;
+        EntryPtr pEntry;        // null only for an impact whose cast was not followed
+    };
+
+    static bool GetEnabled()
+    {
+        static const bool s_bEnabled = []()
+        {
+            const bool bOn = Config::Get<bool>("CAST_DATA", true);
+            LOG_INFO("Cast data carried with spell casts: %s", bOn ? "on" : "off");
+            return bOn;
+        }();
+
+        return s_bEnabled;
+    }
+
+    static const bool s_bEnabledLogged = (GetEnabled(), true);
+
+    static uint64_t s_nSerial = 0;
+    // Queued and casting actions, by node (compared only: one may be gone).
+    static std::unordered_map<CNWSObjectActionNode*, EntryPtr> s_ByNode;
+    // Posted SpellImpact events, by the script data each carries.
+    static std::unordered_map<void*, EntryPtr> s_ByImpact;
+    static std::vector<Frame> s_Stack;
+    // The data NWNX_Risenholm_AddCastSpellActions queues with, for the AddCastSpellActions
+    // it calls. Set only around that call.
+    static std::optional<std::string> s_sNext;
+    // SpellCastAndImpact's nesting, and the cast whose own impact the outermost is posting.
+    static int32_t s_nImpactDepth = 0;
+    static EntryPtr s_pImpactPending;
+
+    static constexpr size_t PURGE_AT = 1024;
+
+    static EntryPtr MakeEntry(ObjectID oidCaster, int32_t nSpellId)
+    {
+        auto pEntry = std::make_shared<Entry>();
+        pEntry->oidCaster = oidCaster;
+        pEntry->nSpellId = nSpellId;
+        pEntry->nSerial = ++s_nSerial;
+        return pEntry;
+    }
+
+    // Entries whose caster has gone without its cast being seen to an end, once there are
+    // enough of them to matter.
+    template <typename Map>
+    static void Purge(Map &map)
+    {
+        if (map.size() < PURGE_AT)
+            return;
+
+        for (auto it = map.begin(); it != map.end();)
+            it = Utils::GetGameObject(it->second->oidCaster) ? std::next(it) : map.erase(it);
+    }
+
+    static void GetCastNodes(CNWSObject *pObject, std::vector<CNWSObjectActionNode*> &nodes)
+    {
+        nodes.clear();
+
+        auto *pList = pObject->m_lQueuedActions.m_pcExoLinkedListInternal;
+        if (!pList)
+            return;
+
+        for (auto pos = pList->pHead; pos; pos = pos->pNext)
+        {
+            auto *pNode = static_cast<CNWSObjectActionNode*>(pos->pObject);
+            if (pNode && pNode->m_nActionId == ACTION_CASTSPELL)
+                nodes.push_back(pNode);
+        }
+    }
+
+    static Frame *GetCurrent()
+    {
+        return s_Stack.empty() ? nullptr : &s_Stack.back();
+    }
+}
+
+static Hooks::Hook s_CastDataQueueHook = Hooks::HookFunction(&CNWSCreature::AddCastSpellActions,
+    +[](CNWSCreature *pCreature, uint32_t nSpellId, int32_t nMultiClass, int32_t nDomainLevel, int32_t nMetaType,
+        BOOL bSpontaneousCast, Vector vTargetLocation, ObjectID oidTarget, BOOL bAreaTarget, BOOL bAddToFront,
+        BOOL bFake, uint8_t nProjectilePathType, BOOL bInstant, BOOL bAllowPolymorphedCast, int32_t nFeat,
+        uint8_t nCasterLevel) -> BOOL
+    {
+        auto CallOriginal = [&]() -> BOOL
+        {
+            return s_CastDataQueueHook->CallOriginal<BOOL>(pCreature, nSpellId, nMultiClass, nDomainLevel, nMetaType,
+                bSpontaneousCast, vTargetLocation, oidTarget, bAreaTarget, bAddToFront, bFake, nProjectilePathType,
+                bInstant, bAllowPolymorphedCast, nFeat, nCasterLevel);
+        };
+
+        if (!CastData::GetEnabled())
+            return CallOriginal();
+
+        using namespace CastData;
+
+        EntryPtr pEntry = MakeEntry(pCreature->m_idSelf, (int32_t)nSpellId);
+
+        if (s_sNext)
+        {
+            pEntry->sData = std::move(*s_sNext);
+            s_sNext.reset();
+        }
+        else if (auto *pFrame = GetCurrent(); pFrame && pFrame->eStage == Stage::Queue && pFrame->pEntry &&
+                 pFrame->pEntry->oidCaster == pCreature->m_idSelf)
+        {
+            // Queued from the input event of the cast it replaces.
+            pEntry->sData = pFrame->pEntry->sData;
+        }
+
+        std::vector<CNWSObjectActionNode*> before, after;
+        GetCastNodes(pCreature, before);
+
+        s_Stack.push_back({Stage::Queue, pEntry});
+        const BOOL bResult = CallOriginal();
+        s_Stack.pop_back();
+
+        GetCastNodes(pCreature, after);
+
+        for (auto *pNode : after)
+        {
+            if (std::find(before.begin(), before.end(), pNode) != before.end())
+                continue;
+
+            // Queued under its own entry by a cast made inside this one's input event.
+            auto it = s_ByNode.find(pNode);
+            if (it != s_ByNode.end() && it->second->nSerial > pEntry->nSerial)
+                continue;
+
+            s_ByNode[pNode] = pEntry;
+        }
+
+        Purge(s_ByNode);
+        return bResult;
+    }, Hooks::Order::Earliest);
+
+static Hooks::Hook s_CastDataCastHook = Hooks::HookFunction(&CNWSCreature::AIActionCastSpell,
+    +[](CNWSCreature *pCreature, CNWSObjectActionNode *pNode) -> uint32_t
+    {
+        if (!CastData::GetEnabled() || !pNode)
+            return s_CastDataCastHook->CallOriginal<uint32_t>(pCreature, pNode);
+
+        using namespace CastData;
+
+        const int32_t nSpellId = (int32_t)pNode->m_pParameter[CAST_PARAM_SPELL];
+        EntryPtr pEntry;
+
+        auto it = s_ByNode.find(pNode);
+        if (it != s_ByNode.end() && it->second->oidCaster == pCreature->m_idSelf && it->second->nSpellId == nSpellId)
+        {
+            pEntry = it->second;
+        }
+        else
+        {
+            // A cast queued some way the queue hook did not see, or a node the allocator
+            // has handed out again since a cast that was never seen to an end.
+            pEntry = MakeEntry(pCreature->m_idSelf, nSpellId);
+            s_ByNode[pNode] = pEntry;
+            Purge(s_ByNode);
+        }
+
+        s_Stack.push_back({Stage::Cast, pEntry});
+        const uint32_t nResult = s_CastDataCastHook->CallOriginal<uint32_t>(pCreature, pNode);
+        s_Stack.pop_back();
+
+        if (nResult != 1)
+            s_ByNode.erase(pNode);
+
+        return nResult;
+    }, Hooks::Order::Earliest);
+
+static Hooks::Hook s_CastDataClearHook = Hooks::HookFunction(Functions::_ZN12CNWSCreature11ClearActionEP20CNWSObjectActionNodei,
+    (void*)+[](CNWSCreature *pCreature, CNWSObjectActionNode *pNode, BOOL bIsTopmostAction) -> BOOL
+    {
+        const BOOL bCleared = s_CastDataClearHook->CallOriginal<BOOL>(pCreature, pNode, bIsTopmostAction);
+
+        // Only a node the engine agreed to clear: a cast past its conjure carries on.
+        if (bCleared && !CastData::s_ByNode.empty())
+            CastData::s_ByNode.erase(pNode);
+
+        return bCleared;
+    }, Hooks::Order::Early);
+
+static Hooks::Hook s_CastDataImpactHook = Hooks::HookFunction(&CNWSObject::SpellCastAndImpact,
+    +[](CNWSObject *pObject, uint32_t nSpellId, Vector vTargetPosition, ObjectID oidTarget, uint8_t nMultiClass,
+        ObjectID oidItem, BOOL bSpellCountered, BOOL bCounteringSpell, uint8_t nProjectilePathType,
+        BOOL bInstantSpell) -> void
+    {
+        auto CallOriginal = [&]()
+        {
+            s_CastDataImpactHook->CallOriginal<void>(pObject, nSpellId, vTargetPosition, oidTarget, nMultiClass,
+                oidItem, bSpellCountered, bCounteringSpell, nProjectilePathType, bInstantSpell);
+        };
+
+        if (!CastData::GetEnabled())
+            return CallOriginal();
+
+        using namespace CastData;
+
+        if (s_nImpactDepth == 0)
+        {
+            s_pImpactPending.reset();
+
+            auto *pFrame = GetCurrent();
+            if (pFrame && pFrame->eStage == Stage::Cast && pFrame->pEntry &&
+                pFrame->pEntry->oidCaster == pObject->m_idSelf && pFrame->pEntry->nSpellId == (int32_t)nSpellId &&
+                oidItem == Constants::OBJECT_INVALID)
+            {
+                s_pImpactPending = pFrame->pEntry;
+            }
+        }
+
+        s_nImpactDepth++;
+        CallOriginal();
+        s_nImpactDepth--;
+
+        if (s_nImpactDepth == 0)
+            s_pImpactPending.reset();
+    }, Hooks::Order::Earliest);
+
+static Hooks::Hook s_CastDataPostHook = Hooks::HookFunction(&CServerAIMaster::AddEventDeltaTime,
+    +[](CServerAIMaster *pThis, uint32_t nDaysFromNow, uint32_t nTimeFromNow, ObjectID oidCaller,
+        ObjectID oidObject, uint32_t nEventId, void *pScript) -> BOOL
+    {
+        if (nEventId == Constants::AIMasterEvent::SpellImpact && pScript && CastData::GetEnabled())
+        {
+            using namespace CastData;
+
+            if (s_pImpactPending && s_nImpactDepth == 1 && oidObject == s_pImpactPending->oidCaster)
+            {
+                s_ByImpact[pScript] = s_pImpactPending;
+                s_pImpactPending.reset();
+                Purge(s_ByImpact);
+            }
+            else if (!s_ByImpact.empty())
+            {
+                s_ByImpact.erase(pScript);
+            }
+        }
+
+        return s_CastDataPostHook->CallOriginal<BOOL>(pThis, nDaysFromNow, nTimeFromNow, oidCaller, oidObject,
+                                                      nEventId, pScript);
+    }, Hooks::Order::Earliest);
+
+static Hooks::Hook s_CastDataScriptHook = Hooks::HookFunction(Functions::_ZN12CNWSCreature12EventHandlerEjjPvjj,
+    (void*)+[](CNWSCreature *pCreature, uint32_t nEventId, ObjectID oidCaller, void *pScript,
+               uint32_t nCalendarDay, uint32_t nTimeOfDay) -> void
+    {
+        if (nEventId != Constants::AIMasterEvent::SpellImpact || !CastData::GetEnabled())
+            return s_CastDataScriptHook->CallOriginal<void>(pCreature, nEventId, oidCaller, pScript, nCalendarDay,
+                                                            nTimeOfDay);
+
+        using namespace CastData;
+
+        EntryPtr pEntry;
+
+        if (pScript)
+        {
+            auto it = s_ByImpact.find(pScript);
+            if (it != s_ByImpact.end())
+            {
+                pEntry = std::move(it->second);
+                s_ByImpact.erase(it);
+            }
+        }
+
+        // A frame even for an impact not followed, so that its script never reads a cast
+        // further out.
+        s_Stack.push_back({Stage::Script, pEntry});
+        s_CastDataScriptHook->CallOriginal<void>(pCreature, nEventId, oidCaller, pScript, nCalendarDay, nTimeOfDay);
+        s_Stack.pop_back();
+    }, Hooks::Order::Earliest);
+
+NWNX_EXPORT ArgumentStack AddCastSpellActions(ArgumentStack&& args)
+{
+    auto *pCreature                = Utils::PopCreature(args);
+    auto oidTarget                 = args.extract<ObjectID>();
+    const auto vTargetLocation     = args.extract<Vector>();
+    const auto nSpellId            = args.extract<int32_t>();
+    const auto nMultiClass         = args.extract<int32_t>();
+    const auto nMetaType           = args.extract<int32_t>();
+    const auto nDomainLevel        = args.extract<int32_t>();
+    auto nProjectilePathType       = args.extract<int32_t>();
+    const bool bInstant            = !!args.extract<int32_t>();
+    const bool bClearActions       = !!args.extract<int32_t>();
+    const bool bAddToFront         = !!args.extract<int32_t>();
+    auto sCastData                 = args.extract<std::string>();
+
+    if (!pCreature)
+        return 0;
+
+    // As NWNX_Creature_AddCastSpellActions, of which this is a copy but for the cast data.
+    ASSERT_OR_THROW(oidTarget != Constants::OBJECT_INVALID);
+    ASSERT_OR_THROW(nSpellId >= 0);
+    ASSERT_OR_THROW(nMultiClass >= 0);
+    ASSERT_OR_THROW(nMetaType >= 0);
+    ASSERT_OR_THROW(nMetaType <= 32);
+    ASSERT_OR_THROW(nDomainLevel >= 0);
+    ASSERT_OR_THROW(nProjectilePathType >= 0);
+    ASSERT_OR_THROW(nProjectilePathType <= 4);
+
+    if (nProjectilePathType == 4)
+        nProjectilePathType = 5;
+
+    bool bAreaTarget = false;
+    if (Utils::AsNWSArea(Utils::GetGameObject(oidTarget)))
+    {
+        bAreaTarget = true;
+        oidTarget = Constants::OBJECT_INVALID;
+    }
+
+    if (bClearActions)
+        pCreature->ActionManager(0x00000001);
+
+    uint8_t nCasterLevel = 0xFF;
+    if (nMultiClass == 254)
+    {
+        nCasterLevel = pCreature->m_pStats->GetSpellLikeAbilityCasterLevel(nSpellId);
+        if (nCasterLevel == 0xFF)
+            return 0;
+    }
+
+    if (!sCastData.empty())
+        CastData::s_sNext = std::move(sCastData);
+
+    const int32_t nResult = pCreature->AddCastSpellActions(nSpellId, nMultiClass, nDomainLevel, nMetaType, false,
+        vTargetLocation, oidTarget, bAreaTarget, bAddToFront, false, (uint8_t)nProjectilePathType, bInstant, false, -1,
+        nCasterLevel);
+
+    // Not taken if the queue hook never ran.
+    CastData::s_sNext.reset();
+
+    if (nResult && bAddToFront && bInstant && !bClearActions)
+        pCreature->m_bLastSpellCast = false;
+
+    return nResult;
+}
+
+NWNX_EXPORT ArgumentStack GetCastData(ArgumentStack&&)
+{
+    auto *pFrame = CastData::GetCurrent();
+    return std::string(pFrame && pFrame->pEntry ? pFrame->pEntry->sData : "");
+}
+
+NWNX_EXPORT ArgumentStack SetCastData(ArgumentStack&& args)
+{
+    const auto sCastData = args.extract<std::string>();
+
+    if (auto *pFrame = CastData::GetCurrent(); pFrame && pFrame->pEntry)
+        pFrame->pEntry->sData = sCastData;
+
+    return {};
+}

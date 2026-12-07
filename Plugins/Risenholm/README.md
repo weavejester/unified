@@ -19,6 +19,7 @@
 | `NWNX_RISENHOLM_CAST_CUTS_ROUND` | 0/1/2 | A player's spell cast or item use during an attack round starts at once instead of waiting for the round to end. 0 (default) off; 1 the rest of the attack round is forgiven; 2 the rest is added to the spell round. See "A spell cast or item use in an attack round starts at once" below. |
 | `NWNX_RISENHOLM_CAST_CUTS_ROUND_NPCS` | true/false | Gives NPCs the same. Default off. |
 | `NWNX_RISENHOLM_CAST_LOSES_SIGHT` | true/false | Default true. A cast stops when its target hides from the caster at any point before the spell is let go, or goes to the target's `CAST_DECOY`. See "A cast stops when its target hides" below. |
+| `NWNX_RISENHOLM_CAST_DATA` | true/false | Default true. Carries the data a cast was queued with (`NWNX_Risenholm_AddCastSpellActions`) to its events and its spell script. See "Cast data" below. |
 | `NWNX_RISENHOLM_LOG_EFFECT_LOSS` | true/false | Default true. Logs `EFFECT_LOSS` lines when a player character loses its summon effect, has 12 or more timed or permanent effects removed within 2 s net of those applied (so recasts do not count), or has its summon unsummoned, each with the script that asked (a queued `RemoveEffect` is traced back to its caller) and a native backtrace; and when a queued removal event reads a different effect id than the one the script asked to remove (the effect was freed and its memory reused). At most 60 lines a minute. Hooks `CServerAIMaster::AddEventDeltaTime` and `OnEffectRemoved`, `CNWSCreature::EventHandler` and `UnsummonMyself`. |
 | `NWNX_RISENHOLM_LOG_COMBAT_ROUND` | true/false | Logs every combat round start and end, each attack group as it fires, and each schedule kept and restored, with a millisecond clock (`Combat round [ms] <creature>: ...`). For measuring; every creature in combat logs, so leave it off on a live server. |
 | `NWNX_RISENHOLM_FAST_TAG_LOOKUP` | true/false | Default true. Keeps the module's tag table in a hash map instead of the engine's sorted array, which every object created or destroyed had to shift. See "The module's tag table, as a hash map" below. |
@@ -436,6 +437,42 @@ before and the cast stops now; 2.3 s in, after the release, they land as before.
 Magic Missile or a Fireball hidden from at 0.6 s or 1.7 s went to the decoy, and a Cure stopped.
 A target moved 20 m away, out of perception range, was hit as before. On unless
 `NWNX_RISENHOLM_CAST_LOSES_SIGHT=n`.
+
+### Cast data
+
+`NWNX_Risenholm_AddCastSpellActions` queues a cast as `NWNX_Creature_AddCastSpellActions` does,
+with one more argument: a string (JSON by convention) that goes with that cast and no other.
+`NWNX_Risenholm_GetCastData` reads it back wherever the cast is being dealt with: its
+`NWNX_ON_INPUT_CAST_SPELL` event, the events run while it casts (`NWNX_ON_DECREMENT_SPELL_COUNT`,
+`NWNX_ON_CAST_SPELL`), and the spell's own script, with anything that runs through `ExecuteScript`.
+`NWNX_Risenholm_SetCastData` replaces it from any of those, for the stages after. From a cast's
+input event that is the data it is queued with, so a player's own cast can be given some.
+
+Nothing the engine keeps is a cast's own in all of those places. The spell's script runs on an
+`AIMasterEvent::SpellImpact` posted for after the projectile's flight, and the engine puts back
+the cast's spell, target, position, item, and feat on the caster for it, but not its metamagic,
+class, or domain level: `GetMetaMagicFeat` and `GetLastSpellCastClass` read whatever the caster's
+latest cast left (`CNWSCreature::EventHandler`, 8193.37 @ 0x4807a3). Seen on dev 2026-12-07: five
+ground-targeted Acid Splashes 0.2 s apart, queued with metamagic 1, 2, 4, 0, and 0, all read 0 in
+their scripts, while each read its own cast data.
+
+The data follows the cast through four stages, each a hook: `AddCastSpellActions` (it wraps
+NWNX_Events' input hook, so the input event sees the cast's data), `AIActionCastSpell` (every
+frame of the action, its node's data current; a result other than 1, or `ClearAction`, ends it),
+the outermost `SpellCastAndImpact` made inside the caster's own cast action, of its spell, with no
+item (whose `SpellImpact` event `AddEventDeltaTime` files by the script data it carries), and
+`CNWSCreature::EventHandler` for that event, which runs the script inline. Each stage pushes the
+cast onto a stack and pops it after, so a script that queues another cast, or an event run
+inside another's, reads its own. An item cast a script makes from the cast's events (Doublecast)
+runs deeper than the cast's own `SpellCastAndImpact`, and is not taken for it.
+
+A cast queued inside another cast's input event, by the same creature and with no data of its
+own, takes that cast's: it is a script putting another cast in its place, as a Polarized
+re-queue does. Casts by placeables and doors, item casts, and the scripts of an area of effect
+the spell leaves read `""`.
+
+`NWNX_RISENHOLM_CAST_DATA=n` leaves every hook to the engine. `AddCastSpellActions` still queues
+the cast, without its data, and `GetCastData` reads `""`.
 
 ### Stuck client guard
 

@@ -568,6 +568,35 @@ int NWNX_Risenholm_GetAttackAbsorbed(object oAttacker, int nAttackNumber);
 /// @param sRows The placeables.2da rows, separated by commas. Replaces any given before.
 void NWNX_Risenholm_SetShelterAppearances(string sRows);
 
+/// @brief Queue a spell cast as NWNX_Creature_AddCastSpellActions does, with data that goes
+/// with this cast and no other, for NWNX_Risenholm_GetCastData to read wherever the cast is
+/// dealt with: its input event, the events run while it casts, and the spell's own script.
+/// @note The engine keeps nothing that is a cast's own in all of those places. In the spell's
+/// script even GetMetaMagicFeat, GetLastSpellCastClass, and the domain level may be a later
+/// cast's: the script runs on an event after the projectile's flight, and only the spell,
+/// target, item, and feat are put back for it. Creature casters only; item casts and the
+/// scripts of an area of effect the spell leaves read "".
+/// @param sCastData The data, JSON by convention. "" queues with none, except that a cast
+/// queued inside another cast's input event, by the same creature, takes that cast's: it is
+/// a script putting another cast in its place (the Polarized re-queue).
+/// @return As NWNX_Creature_AddCastSpellActions: TRUE if the cast was queued.
+int NWNX_Risenholm_AddCastSpellActions(object oCreature, object oTarget, vector vTargetLocation, int nSpellID, int nMultiClass, int nMetaMagic = METAMAGIC_NONE, int nDomainLevel = 0, int nProjectilePathType = PROJECTILE_PATH_TYPE_DEFAULT, int bInstant = FALSE, int bClearActions = FALSE, int bAddToFront = FALSE, string sCastData = "");
+
+/// @brief Get the data the cast now being dealt with was queued with
+/// (NWNX_Risenholm_AddCastSpellActions), or was given since (NWNX_Risenholm_SetCastData).
+/// @note Answers in NWNX_ON_INPUT_CAST_SPELL_*, NWNX_ON_DECREMENT_SPELL_COUNT_*, and
+/// NWNX_ON_CAST_SPELL_* for a creature's cast, and in the spell's script and whatever that
+/// runs with ExecuteScript (the spellhook). "" anywhere else, after a DelayCommand, and on
+/// a build without this function.
+/// @return The data, or "" if the cast has none.
+string NWNX_Risenholm_GetCastData();
+
+/// @brief Replace the data of the cast now being dealt with, for every stage after this one.
+/// @note From the same places as NWNX_Risenholm_GetCastData. From a cast's input event it is
+/// the data the cast is queued with, so a player's own cast can be given some.
+/// @param sCastData The data, JSON by convention.
+void NWNX_Risenholm_SetCastData(string sCastData);
+
 /// @}
 
 void NWNX_Risenholm_SetPCLikeStatus(object oSourcePC, object oTargetPC, int bNewAttitude, int bSetReciprocal=TRUE)
@@ -1092,4 +1121,34 @@ void NWNX_Risenholm_SetShelterAppearances(string sRows)
 {
     NWNXPushString(sRows);
     NWNXCall(NWNX_Risenholm, "SetShelterAppearances");
+}
+
+int NWNX_Risenholm_AddCastSpellActions(object oCreature, object oTarget, vector vTargetLocation, int nSpellID, int nMultiClass, int nMetaMagic = METAMAGIC_NONE, int nDomainLevel = 0, int nProjectilePathType = PROJECTILE_PATH_TYPE_DEFAULT, int bInstant = FALSE, int bClearActions = FALSE, int bAddToFront = FALSE, string sCastData = "")
+{
+    NWNXPushString(sCastData);
+    NWNXPushInt(bAddToFront);
+    NWNXPushInt(bClearActions);
+    NWNXPushInt(bInstant);
+    NWNXPushInt(nProjectilePathType);
+    NWNXPushInt(nDomainLevel);
+    NWNXPushInt(nMetaMagic);
+    NWNXPushInt(nMultiClass);
+    NWNXPushInt(nSpellID);
+    NWNXPushVector(vTargetLocation);
+    NWNXPushObject(oTarget);
+    NWNXPushObject(oCreature);
+    NWNXCall(NWNX_Risenholm, "AddCastSpellActions");
+    return NWNXPopInt();
+}
+
+string NWNX_Risenholm_GetCastData()
+{
+    NWNXCall(NWNX_Risenholm, "GetCastData");
+    return NWNXPopString();
+}
+
+void NWNX_Risenholm_SetCastData(string sCastData)
+{
+    NWNXPushString(sCastData);
+    NWNXCall(NWNX_Risenholm, "SetCastData");
 }
