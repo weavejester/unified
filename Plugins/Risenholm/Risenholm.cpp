@@ -1419,8 +1419,47 @@ static Hooks::Hook s_ResolveAttackRollHook = Hooks::HookFunction(&CNWSCreature::
         pAttackData->m_nToHitRoll = nAttackRoll;
         pAttackData->m_nToHitMod = nAttackRollModifier;
 
-        if (pThis->ResolveDefensiveEffects(pTarget, (nAttackRoll + nAttackRollModifier >= nArmorClass)))
+        // RISENHOLM MODIFICATION: Deflect Missiles
+        // The engine's Deflect Arrows ends ResolveDefensiveEffects, after the
+        // concealment and miss chance rolls, and asks for a free hand (nothing
+        // in the left, and no ranged or two-handed weapon in the right) and a
+        // Reflex save against DEFLECT_ARROWS_DC. Ours, Deflect Missiles, asks
+        // for neither: the first ranged attack in a round that would hit a
+        // creature with the feat is deflected, unless it is flat-footed (read
+        // from ResolveDefensiveEffects' decompile, 8193.37; this hook is its
+        // only caller). Clearing the round's flag around the call keeps the
+        // engine's own check out and leaves concealment resolving first, as
+        // before. Its one other step, CalculateProjectileTimeToTarget for the
+        // attacker's weapon, changes nothing and its result is discarded.
+        static_assert(offsetof(CNWSCombatRound, m_bDeflectArrow) == 0x2f30, "CNWSCombatRound layout changed");
+        static_assert(offsetof(CNWSCombatAttackData, m_bRangedAttack) == 0x5c, "CNWSCombatAttackData layout changed");
+        static_assert(offsetof(CNWSCombatAttackData, m_bAttackDeflected) == 0x74, "CNWSCombatAttackData layout changed");
+        static_assert(offsetof(CNWSCombatAttackData, m_nAttackResult) == 0x78, "CNWSCombatAttackData layout changed");
+        const bool bWouldHit = nAttackRoll + nAttackRollModifier >= nArmorClass;
+        CNWSCombatRound *pTargetRound = pCreature ? pCreature->m_pcCombatRound : nullptr;
+        const BOOL bDeflectReady = pTargetRound ? pTargetRound->m_bDeflectArrow : false;
+
+        if (pTargetRound)
+            pTargetRound->m_bDeflectArrow = false;
+
+        const BOOL bDefended = pThis->ResolveDefensiveEffects(pTarget, bWouldHit);
+
+        if (pTargetRound)
+            pTargetRound->m_bDeflectArrow = bDeflectReady;
+
+        if (bDefended)
             return;
+
+        if (bWouldHit && bDeflectReady && pAttackData->m_bRangedAttack &&
+            !pCreature->GetFlatFooted() &&
+            pCreature->m_pStats->HasFeat(Constants::Feat::DeflectArrows))
+        {
+            pTargetRound->SetDeflectArrow(false);
+            pAttackData->m_nAttackResult = 2;/*Deflected*/
+            pAttackData->m_bAttackDeflected = true;
+            return;
+        }
+        // END RISENHOLM MODIFICATION
 
         // Parry Check
         if (pCreature)
