@@ -16,6 +16,7 @@
 #include "API/CNWSInventory.hpp"
 #include "API/CNWBaseItemArray.hpp"
 #include "API/CNWBaseItem.hpp"
+#include "API/CNWFeat.hpp"
 #include "API/CServerAIMaster.hpp"
 #include "API/CTwoDimArrays.hpp"
 #include "API/CNWSAreaOfEffectObject.hpp"
@@ -1424,13 +1425,25 @@ static Hooks::Hook s_ResolveAttackRollHook = Hooks::HookFunction(&CNWSCreature::
         // concealment and miss chance rolls, and asks for a free hand (nothing
         // in the left, and no ranged or two-handed weapon in the right) and a
         // Reflex save against DEFLECT_ARROWS_DC. Ours, Deflect Missiles, asks
-        // for neither: the first ranged attack in a round that would hit a
-        // creature with the feat is deflected, unless it is flat-footed (read
-        // from ResolveDefensiveEffects' decompile, 8193.37; this hook is its
-        // only caller). Clearing the round's flag around the call keeps the
+        // for no free hand, and in place of the save the creature rolls an
+        // attack of its own against the missile's: d20 plus the attack bonus
+        // its character sheet shows for what it holds (ranged if its right
+        // hand has a ranged weapon, else melee), meeting or beating the
+        // incoming total, as a Parry check does below. The first ranged
+        // attack in a round that would hit a creature with the feat gets the
+        // try, unless it is flat-footed, and the try is spent win or lose:
+        // the engine clears the flag before its save as well (read from
+        // ResolveDefensiveEffects' decompile, 8193.37; this hook is its only
+        // caller). "Would hit" is the real test below, so a natural 1 never
+        // spends it and a natural 20 can be deflected; the engine's own used
+        // the bare total. Clearing the round's flag around the call keeps the
         // engine's own check out and leaves concealment resolving first, as
         // before. Its one other step, CalculateProjectileTimeToTarget for the
         // attacker's weapon, changes nothing and its result is discarded.
+        // GetMeleeAttackBonus and GetRangedAttackBonus read only the creature
+        // and its gear (the Weapon plugin's hooks on them too), unlike
+        // GetAttackModifierVersus, which reads and counts up the creature's
+        // own current attack in its combat round.
         static_assert(offsetof(CNWSCombatRound, m_bDeflectArrow) == 0x2f30, "CNWSCombatRound layout changed");
         static_assert(offsetof(CNWSCombatAttackData, m_bRangedAttack) == 0x5c, "CNWSCombatAttackData layout changed");
         static_assert(offsetof(CNWSCombatAttackData, m_bAttackDeflected) == 0x74, "CNWSCombatAttackData layout changed");
@@ -1450,14 +1463,45 @@ static Hooks::Hook s_ResolveAttackRollHook = Hooks::HookFunction(&CNWSCreature::
         if (bDefended)
             return;
 
-        if (bWouldHit && bDeflectReady && pAttackData->m_bRangedAttack &&
+        if (nAttackRoll != 1 && (bWouldHit || nAttackRoll == 20) &&
+            bDeflectReady && pAttackData->m_bRangedAttack &&
             !pCreature->GetFlatFooted() &&
             pCreature->m_pStats->HasFeat(Constants::Feat::DeflectArrows))
         {
             pTargetRound->SetDeflectArrow(false);
-            pAttackData->m_nAttackResult = 2;/*Deflected*/
-            pAttackData->m_bAttackDeflected = true;
-            return;
+
+            const int32_t nDeflectRoll = Globals::Rules()->RollDice(1, 20);
+            const int32_t nDeflectBonus = pCreature->GetRangeWeaponEquipped()
+                ? pCreature->m_pStats->GetRangedAttackBonus(true, false)
+                : pCreature->m_pStats->GetMeleeAttackBonus(false, true, false);
+            const int32_t nIncoming = nAttackRoll + nAttackRollModifier;
+            const bool bDeflected = nDeflectRoll + nDeflectBonus >= nIncoming;
+
+            // The engine's save put its roll in the combat log; this puts the
+            // opposed one in both sides'. SendFeedbackString does nothing for
+            // a creature no player controls.
+            CExoString sFeedback;
+            sFeedback.Format("%s : %s : *%s* : (%d + %d = %d vs. %d)",
+                pCreature->m_pStats->GetFullName().CStr(),
+                Globals::Rules()->GetFeat(Constants::Feat::DeflectArrows)->GetNameText().CStr(),
+                bDeflected ? "success" : "failure",
+                nDeflectRoll, nDeflectBonus, nDeflectRoll + nDeflectBonus, nIncoming);
+            pCreature->SendFeedbackString(sFeedback);
+            pThis->SendFeedbackString(sFeedback);
+
+            if (Globals::EnableCombatDebugging())
+            {
+                CExoString sAdd;
+                sAdd.Format(" Deflect %d + %d vs. %d", nDeflectRoll, nDeflectBonus, nIncoming);
+                pAttackData->m_sAttackDebugText = pAttackData->m_sAttackDebugText + sAdd;
+            }
+
+            if (bDeflected)
+            {
+                pAttackData->m_nAttackResult = 2;/*Deflected*/
+                pAttackData->m_bAttackDeflected = true;
+                return;
+            }
         }
         // END RISENHOLM MODIFICATION
 
