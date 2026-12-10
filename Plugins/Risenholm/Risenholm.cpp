@@ -37,6 +37,7 @@
 #include "API/CExoLinkedListInternal.hpp"
 #include "API/CNWSScriptVar.hpp"
 #include "API/CNWSScriptVarTable.hpp"
+#include "API/NWSVMachineUtils.hpp"
 #include "API/CServerExoAppInternal.hpp"
 #include "API/CNetLayer.hpp"
 #include "API/CNetLayerPlayerInfo.hpp"
@@ -6548,6 +6549,70 @@ static std::vector<uint8_t> SerializeAfterimage(CNWSCreature *pSource)
         std::swap(pSource->m_pcItemRepository->m_oidItems.m_pcExoLinkedListInternal, emptyItems.m_pcExoLinkedListInternal);
 
     return data;
+}
+
+// A creature as ObjectToJson(oCreature, TRUE) saves it, less three things a
+// copy made to fight has no use for, set aside for the save and put back
+// after it: its backpack, its locals, and its own SQLite database. Every
+// effect is kept, and the equipped items in full. Shadow Step's clone
+// (pw_sp_shadowstep) is made from it.
+//
+// ObjectToJson saves the whole inventory, bags and all, and the clone's
+// patch then dropped it: on prod a step held up the server 150 ms at the
+// 90th percentile and up to 390 ms (2026-12-10). On dev the save cost about
+// 85 us for each item carried, and the patch, which copies its whole input,
+// about 25 us more, while building the clone itself took about 1 ms.
+//
+// The backpack is set aside as SerializeAfterimage sets it aside. The
+// locals are replaced by the clone's own anyway. The database goes because
+// CNWSObject::SaveSqliteDatabase writes one only when m_sqlite_db is set
+// (read from the decompile), and a player's is serialised and compressed
+// with every save; the patch dropped it too.
+struct CloneSourceSetAside
+{
+    CNWSCreature *pCreature;
+    CExoLinkedList<OBJECT_ID> emptyItems;
+    std::unordered_map<CExoString, CNWSScriptVar> vars;
+    std::shared_ptr<NWSQLite::Database> db;
+
+    explicit CloneSourceSetAside(CNWSCreature *p) : pCreature(p)
+    {
+        Swap();
+    }
+
+    // Put back even if the save throws: emptyItems must not be left holding
+    // the creature's real list when it is destroyed.
+    ~CloneSourceSetAside()
+    {
+        Swap();
+    }
+
+    void Swap()
+    {
+        if (pCreature->m_pcItemRepository)
+            std::swap(pCreature->m_pcItemRepository->m_oidItems.m_pcExoLinkedListInternal, emptyItems.m_pcExoLinkedListInternal);
+        std::swap(pCreature->m_ScriptVars.m_vars, vars);
+        std::swap(pCreature->m_sqlite_db, db);
+    }
+};
+
+NWNX_EXPORT ArgumentStack CreatureToCloneJson(ArgumentStack&& args)
+{
+    auto *pCreature = Utils::PopCreature(args);
+
+    if (!pCreature)
+        return JsonEngineStructure(json(), CExoString(""));
+
+    CloneSourceSetAside setAside(pCreature);
+    return NWSVMachineUtils::SerializeToJson(pCreature, true);
+}
+
+// 1, for a script to learn once a load that this build has
+// CreatureToCloneJson: a call to a function an older build lacks logs an
+// error and gives 0.
+NWNX_EXPORT ArgumentStack GetCloneJsonSupported(ArgumentStack&&)
+{
+    return 1;
 }
 
 NWNX_EXPORT ArgumentStack PrepareAfterimage(ArgumentStack&& args)

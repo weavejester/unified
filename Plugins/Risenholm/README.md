@@ -145,6 +145,10 @@ the 3 s round: queued gadgets went 1.75 s apart, three to a round, on dev.
 
 `NWNX_Risenholm_CreateAfterimageGhost(oCreature, lLocation, oTarget, nFaction, fAnimationSpeed, fLifetime, nSwingMs, nReaction, fSwingDelay)` shows an afterimage as a ghost: a creature built from the same snapshot as `CreateAfterimage`'s clone, with the head the creature is drawn with, but never added to an area and taken out of the AI's lists, so nothing perceives it and it has no AI or combat round. It is written straight to each player who is being shown `oCreature`, at the ready, and swings once at `oTarget` after `fSwingDelay` seconds: a hand-made attack that misses, sent as an update of the attack animation. It is taken off those clients `fLifetime` seconds after its swing and destroyed. A ghost does not walk, and none is made of a creature holding a ranged weapon (it returns `OBJECT_INVALID`). The engine introduces a new creature to a client in two updates, the material values, UI discovery mask, and animation swaps coming in the second, so both are written at once. `NWNX_Risenholm_GetAfterimageGhostsSupported()` returns 1, for a script to learn whether the build has ghosts.
 
+### CreatureToCloneJson
+
+`NWNX_Risenholm_CreatureToCloneJson(oCreature)` returns a creature as `ObjectToJson(oCreature, TRUE)` saves it, less its backpack, its local variables, and its own SQLite database, which are set aside for the save and put back after it. Every effect and every equipped item are kept. `ObjectToJson` saves every item a creature carries, so a copy made from it for Shadow Step's clone cost 150 ms and more for a character with a full pack, nearly all of it items the clone then dropped. `NWNX_Risenholm_GetCloneJsonSupported()` returns 1, for a script to learn whether the build has it.
+
 ### SetAlwaysWalk
 
 `NWNX_Risenholm_SetAlwaysWalk(oCreature, bWalk)` replaces `NWNX_Player_SetAlwaysWalk`, which is

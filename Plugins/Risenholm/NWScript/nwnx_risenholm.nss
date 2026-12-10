@@ -306,6 +306,18 @@ object NWNX_Risenholm_CreateAfterimage(object oCreature, location lLocation, int
 /// logs an error for the call and gives 0, so ask once a module load and keep the answer.
 int NWNX_Risenholm_GetAfterimageGhostsSupported();
 
+/// @brief oCreature as ObjectToJson(oCreature, TRUE) saves it, less its backpack, its locals, and its own
+/// SQLite database, which are set aside for the save and put back: every effect and every equipped item
+/// are kept. Far cheaper than ObjectToJson for a creature carrying a lot, since that saves every item it
+/// carries. Made for Shadow Step's clone (pw_sp_shadowstep).
+/// @param oCreature The creature to save.
+/// @return Its JSON, or JsonNull() if oCreature is not a creature.
+json NWNX_Risenholm_CreatureToCloneJson(object oCreature);
+
+/// @brief TRUE when this build of the plugin has NWNX_Risenholm_CreatureToCloneJson. An older build
+/// logs an error for the call and gives 0, so ask once a module load and keep the answer.
+int NWNX_Risenholm_GetCloneJsonSupported();
+
 /// @brief Show an afterimage of oCreature at lLocation swinging once at oTarget, as a ghost: built as
 /// NWNX_Risenholm_CreateAfterimage builds its clone, and looking the same (it also takes the head
 /// oCreature is drawn with), but in no area and in none of the AI's lists. Nothing perceives it,
@@ -885,6 +897,19 @@ object NWNX_Risenholm_CreateAfterimage(object oCreature, location lLocation, int
 int NWNX_Risenholm_GetAfterimageGhostsSupported()
 {
     NWNXCall(NWNX_Risenholm, "GetAfterimageGhostsSupported");
+    return NWNXPopInt();
+}
+
+json NWNX_Risenholm_CreatureToCloneJson(object oCreature)
+{
+    NWNXPushObject(oCreature);
+    NWNXCall(NWNX_Risenholm, "CreatureToCloneJson");
+    return NWNXPopJson();
+}
+
+int NWNX_Risenholm_GetCloneJsonSupported()
+{
+    NWNXCall(NWNX_Risenholm, "GetCloneJsonSupported");
     return NWNXPopInt();
 }
 
