@@ -617,6 +617,20 @@ applies the engine's own test first and, when it would refuse, returns before th
 `NWNX_Player` run, keeping the link so a later unpossess can succeed. It is here rather than in
 `Plugins/Player` so that an upstream merge cannot lose it.
 
+### Json exception guard
+
+Not an export: a hook on `CNWSVirtualMachineCommands::ExecuteCommand`, through which the VM runs
+every engine command. `JsonString` converts a script string from the game's codepage to UTF-8, but
+`JsonObjectSet` takes its key as raw bytes, and `JsonDump` and `SqlBindJson` serialise strictly. A
+key holding a colour code or an accented letter throws ("invalid UTF-8 byte at index N"), nothing in
+the engine catches it, and the server aborts: production on 2026-12-11 (a Spice Rack save, from
+`JsonDump`), dev on 2026-12-02 (from `SqlBindJson`). With the hook, an exception whose message
+starts `[json.exception.` is logged as an error naming the script, OBJECT_SELF, and the command,
+and that script ends with a VM error (`INVALID COMMAND`); the server, and any script that ran it
+through `ExecuteScript` or `ExecuteScriptChunk`, carries on. Any other exception is thrown on as
+before. Tested on dev 2026-12-11 with `JsonDump`, `SqlBindJson`, and a chunk. On unless
+`NWNX_RISENHOLM_SAFE_JSON_COMMANDS=n`.
+
 ### TURD crossover guard
 
 Not an export: a hook on `CNWSPlayer::DropTURD`. The engine (8193.37) makes a TURD for a leaving

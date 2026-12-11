@@ -5321,6 +5321,91 @@ static Hooks::Hook s_KeepRoundClearActionHook = Hooks::HookFunction(Functions::_
         return s_KeepRoundClearActionHook->CallOriginal<BOOL>(pCreature, pNode, bIsTopmostAction);
     }, Hooks::Order::Early);
 
+// A json a script built can make the engine abort the whole server.
+// JsonString converts a script string from the game's codepage to UTF-8
+// (Encoding::ToUTF8), but JsonObjectSet takes its key as the raw bytes, and
+// JsonDump and SqlBindJson serialise with nlohmann's strict error handler. A
+// key holding a colour code or an accented letter throws type_error 316
+// ("invalid UTF-8 byte at index N"), nothing in the engine catches it, and
+// std::terminate aborts the process. Production went down this way on
+// 2026-12-11, a Spice Rack save keying its summary by "Placeable: " and a
+// chest's name, from JsonDump (ExecuteCommandJsonShared+0xc0b); dev did on
+// 2026-12-02, from SqlBindJson. The module no longer builds those keys, but
+// nothing stops another script doing it.
+//
+// CNWSVirtualMachineCommands::ExecuteCommand is where CVirtualMachine::
+// ExecuteCode runs every engine command. It ends in a jump through a table to
+// the command's handler (8193.37, 0x698730), so the handler returns, and
+// throws, into this hook. An exception from nlohmann (its what() starts with
+// "[json.exception.") is logged with the script, the command, and OBJECT_SELF,
+// and the command returns a VM error, which ends that script the way any VM
+// error does (seen on dev 2026-12-11: an ExecuteScriptChunk that threw ended
+// and the script that ran it carried on). Anything else is thrown on, so a failure
+// no one has seen still stops the server as it always did.
+//
+// The address comes from the exported symbol, as ExecuteCommand is virtual
+// and not in Functions.hpp. Its prologue opens with a six-byte compare, which
+// the hook engine relocates whole (it refused CServerAIMaster::AddObject,
+// whose first five bytes are a compare and a short jump).
+//
+// On unless NWNX_RISENHOLM_SAFE_JSON_COMMANDS=n.
+static bool GetSafeJsonCommands()
+{
+    static const bool s_bOn = []() -> bool
+    {
+        bool b = Config::Get<bool>("SAFE_JSON_COMMANDS", true);
+        LOG_INFO("End the script, not the server, on a json exception in an engine command: %s", b ? "on" : "off");
+        return b;
+    }();
+
+    return s_bOn;
+}
+
+// A VM error code; the engine shows error -N as dialog.tlk strref N, and 642
+// is "ERROR: INVALID COMMAND". Not -639, the code a command returns
+// when it cannot pop its arguments: that reads as STACK UNDERFLOW, which the
+// module has engine bugs of its own under (PW_ spellbook wrappers).
+static constexpr int32_t VM_ERROR_COMMAND_FAILED = -642;
+
+static Hooks::Hook s_SafeJsonCommandHook = []() -> Hooks::Hook
+{
+    if (!GetSafeJsonCommands())
+        return nullptr;
+
+    void *pTarget = dlsym(RTLD_DEFAULT, "_ZN26CNWSVirtualMachineCommands14ExecuteCommandEii");
+
+    if (!pTarget)
+    {
+        LOG_ERROR("CNWSVirtualMachineCommands::ExecuteCommand not found; json exceptions still abort the server");
+        return nullptr;
+    }
+
+    return Hooks::HookFunction(pTarget,
+        (void*)+[](CNWSVirtualMachineCommands *pThis, int32_t nCommandId, int32_t nParameters) -> int32_t
+        {
+            try
+            {
+                return s_SafeJsonCommandHook->CallOriginal<int32_t>(pThis, nCommandId, nParameters);
+            }
+            catch (const std::exception &e)
+            {
+                if (std::strncmp(e.what(), "[json.exception.", 16) != 0)
+                    throw;
+
+                ObjectID oidSelf = Constants::OBJECT_INVALID;
+                auto *pVM = Globals::VirtualMachine();
+
+                if (pVM && pVM->m_nRecursionLevel >= 0)
+                    oidSelf = pVM->m_oidObjectRunScript[pVM->m_nRecursionLevel];
+
+                LOG_ERROR("Script '%s' (OBJECT_SELF %x): engine command %d threw %s. The script ends here; the server carries on.",
+                    Utils::GetCurrentScript().c_str(), oidSelf, nCommandId, e.what());
+
+                return VM_ERROR_COMMAND_FAILED;
+            }
+        }, Hooks::Order::Earliest);
+}();
+
 // The engine's ClearHostileActionsVersus can loop forever, and was the
 // ThreadWatchdog kills production had every few days from September: one,
 // caught live with perf on 2026-11-15, had every sample in it, called from a
