@@ -4416,11 +4416,31 @@ static void TraceUpdate(CNWSMessage *pMessage, CNWSPlayer *pPlayer, CNWSObject *
         pObject->m_vPosition.x, pObject->m_vPosition.y);
 }
 
+// NWNX_Rename's name updates come through the hook below with a FAKE cache.
+// Rename::SendNameUpdate writes a name-only update (appearance flag 0x400)
+// whenever a creature's name override is set or cleared, and since the engine
+// writes no appearance block without a non-null cache, it passes 0xDEADBEEF
+// for one. The engine never reads it for that flag, so nothing in the hook
+// may either. The part refresh did: with a refresh pending for that player
+// and creature, it wrote its two appearance blocks against 0xDEADBEEF, and
+// the engine segfaulted reading it (production, 2026-12-12 04:40:10 UTC, an
+// Intruder killed in a Scar: 24 ms after its invasion ended, a closure's
+// NWNX_Rename_ClearPCNameOverride, most likely the teardown lifting the
+// defenders' "ENEMY" names; the refresh can only have been queued by a
+// texture-replacing VFX ending on that creature in the same moment). A name
+// update is not the one carrying the VFX delete, so the refresh is left
+// queued for the next real update, which follows within a tick.
+static CLastUpdateObject *const RENAME_FAKE_LUO = reinterpret_cast<CLastUpdateObject*>(0xDEADBEEF);
+
 static Hooks::Hook s_WriteGameObjUpdate_UpdateObjectHook = Hooks::HookFunction(&CNWSMessage::WriteGameObjUpdate_UpdateObject,
     +[](CNWSMessage *pThis, CNWSPlayer *pPlayer, CNWSObject *pObject, CLastUpdateObject *pLUO,
         uint32_t nObjectUpdatesRequired, uint32_t nObjectAppearanceUpdatesRequired) -> void
     {
-        bool bCloakSwap = IsCloakSwap(Utils::AsNWSCreature(pObject), pLUO, nObjectAppearanceUpdatesRequired);
+        // The player's cache, or none for a name update from NWNX_Rename,
+        // above. The original still gets pLUO as it came.
+        CLastUpdateObject *pCache = pLUO == RENAME_FAKE_LUO ? nullptr : pLUO;
+
+        bool bCloakSwap = IsCloakSwap(Utils::AsNWSCreature(pObject), pCache, nObjectAppearanceUpdatesRequired);
 
         // What the player's cache held going in, and the message size, for
         // the trace.
@@ -4432,11 +4452,11 @@ static Hooks::Hook s_WriteGameObjUpdate_UpdateObjectHook = Hooks::HookFunction(&
         if (bTrace)
         {
             nSizeBefore = pThis->PeekAtWriteMessageSize();
-            if (pLUO)
+            if (pCache)
             {
-                nPathBefore = pLUO->m_nPlayerPathNumber;
-                vWalkToBefore = pLUO->m_vWalkTo;
-                nAnimBefore = pLUO->m_nAnimation;
+                nPathBefore = pCache->m_nPlayerPathNumber;
+                vWalkToBefore = pCache->m_vWalkTo;
+                nAnimBefore = pCache->m_nAnimation;
             }
         }
 
@@ -4444,14 +4464,16 @@ static Hooks::Hook s_WriteGameObjUpdate_UpdateObjectHook = Hooks::HookFunction(&
             nObjectUpdatesRequired, nObjectAppearanceUpdatesRequired);
 
         if (bTrace)
-            TraceUpdate(pThis, pPlayer, pObject, pLUO, nObjectUpdatesRequired, nSizeBefore, nPathBefore, vWalkToBefore, nAnimBefore);
+            TraceUpdate(pThis, pPlayer, pObject, pCache, nObjectUpdatesRequired, nSizeBefore, nPathBefore, vWalkToBefore, nAnimBefore);
 
         // Right behind the block carrying the swap (see "Shoulders put back").
         if (bCloakSwap)
-            WriteCloakReattach(pThis, pPlayer, Utils::AsNWSCreature(pObject), pLUO);
+            WriteCloakReattach(pThis, pPlayer, Utils::AsNWSCreature(pObject), pCache);
 
-        // Party members come through here with no LUO: nothing to refresh.
-        if (!pLUO || s_PendingPartRefresh.empty())
+        // Party members come through here with no LUO, and NWNX_Rename's name
+        // updates with a fake one: nothing to refresh, and the refresh stays
+        // queued. Past this point pLUO is the player's real cache.
+        if (!pCache || s_PendingPartRefresh.empty())
             return;
 
         auto it = s_PendingPartRefresh.find(PartRefreshKey(pPlayer->m_nPlayerID, pObject->m_idSelf));

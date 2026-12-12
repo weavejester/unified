@@ -199,6 +199,14 @@ two ticks (the chest-delete branch wipes the client's per-part colours and the c
 re-reads them from the item; parts alone re-tint only some of them). The client processes a whole
 message before it renders, so nothing flickers.
 
+NWNX_Rename's name updates come through the same hook, written with `0xDEADBEEF` for the player's
+cached state (`Rename::SendNameUpdate`: the engine writes no appearance block without a non-null
+cache, and never reads it for a name). The hook treats that as no cache and leaves a pending refresh
+for the next real update. Until 2026-12-12 it wrote the refresh into the name update instead, and
+the engine segfaulted reading `0xDEADBEEF` (production 2026-12-12 04:40 UTC, an Intruder's
+invasion ending; reproduced on dev with `RefreshBodyParts` then `NWNX_Rename_ClearPCNameOverride`
+on one creature in one script).
+
 ### FlushObjectUpdates
 
 `NWNX_Risenholm_FlushObjectUpdates(oPlayer)` sends that player's pending game object updates at
