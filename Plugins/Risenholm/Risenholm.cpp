@@ -7389,6 +7389,116 @@ NWNX_EXPORT ArgumentStack SetAlwaysWalk(ArgumentStack&& args)
     return {};
 }
 
+// ---- PackEffect without the leak ----
+//
+// Stands in for NWNX_Effect_PackEffect, which loses two effects on every call
+// for an effect with no links. Its ResolvePack (Plugins/Effect/Effect.cpp) pops
+// both link effects off the argument stack and keeps each only when its
+// bLink*Valid flag is set; one it does not keep is never freed. And one is
+// always there to drop: the script's NWNX_EffectUnpacked always carries both
+// links, and for an unlinked effect UnpackEffect hands back null ones, which
+// NWNXPopEffect turns into empty default effects. Pushing those back gives
+// NWNX a fresh copy of each, and both were lost.
+//
+// Measured on dev 2026-12-22 with malloc's in-use bytes: about 675 bytes a
+// call, two 288-byte CGameEffects and their 48-byte integer arrays, and
+// nothing with this version. On prod 68,794 such empty effects were still
+// allocated from 3.5 hours of play, a quarter of the heap grown in that time,
+// and the server ran out of memory every five days: the module unpacks and
+// repacks an effect to change one field of it (pw_inc_effect's
+// SetEffectInteger and the rest). Upstream's code is unchanged as of
+// 2026-12-20.
+//
+// Upstream's ResolvePack with bReplace false, field for field and in the same
+// order, so the script side is NWNX_Effect's own __NWNX_Effect_ResolvePack.
+// Only what happens to an unused link differs.
+NWNX_EXPORT ArgumentStack PackEffect(ArgumentStack&& args)
+{
+    CGameEffect *eff = new CGameEffect(true);
+
+    eff->m_nItemPropertySourceId = std::stoull(args.extract<std::string>());
+
+    eff->m_sCustomTag = args.extract<std::string>().c_str();
+
+    eff->m_vParamVector[1] = args.extract<Vector>();
+    eff->m_vParamVector[0] = args.extract<Vector>();
+
+    eff->m_oidParamObjectID[3] = args.extract<ObjectID>();
+    eff->m_oidParamObjectID[2] = args.extract<ObjectID>();
+    eff->m_oidParamObjectID[1] = args.extract<ObjectID>();
+    eff->m_oidParamObjectID[0] = args.extract<ObjectID>();
+
+    eff->m_sParamString[5] = args.extract<std::string>().c_str();
+    eff->m_sParamString[4] = args.extract<std::string>().c_str();
+    eff->m_sParamString[3] = args.extract<std::string>().c_str();
+    eff->m_sParamString[2] = args.extract<std::string>().c_str();
+    eff->m_sParamString[1] = args.extract<std::string>().c_str();
+    eff->m_sParamString[0] = args.extract<std::string>().c_str();
+
+    eff->m_nParamFloat[3] = args.extract<float>();
+    eff->m_nParamFloat[2] = args.extract<float>();
+    eff->m_nParamFloat[1] = args.extract<float>();
+    eff->m_nParamFloat[0] = args.extract<float>();
+
+    eff->SetNumIntegers(8); // allocate array
+    eff->m_nParamInteger[7] = args.extract<int32_t>();
+    eff->m_nParamInteger[6] = args.extract<int32_t>();
+    eff->m_nParamInteger[5] = args.extract<int32_t>();
+    eff->m_nParamInteger[4] = args.extract<int32_t>();
+    eff->m_nParamInteger[3] = args.extract<int32_t>();
+    eff->m_nParamInteger[2] = args.extract<int32_t>();
+    eff->m_nParamInteger[1] = args.extract<int32_t>();
+    eff->m_nParamInteger[0] = args.extract<int32_t>();
+    // Overwrite num integers from 8
+    eff->m_nNumIntegers = args.extract<int32_t>();
+
+    // Each link popped here is the VM's own copy, handed over to NWNX: kept,
+    // it becomes the new effect's, and is freed with it; not kept, it is
+    // freed now. Upstream's version stops at the first half.
+    auto bRightLinkValid = args.extract<int32_t>();
+    auto *pRightLink = args.extract<CGameEffect*>();
+    if (bRightLinkValid)
+        eff->m_pLinkRight = pRightLink;
+    else
+    {
+        eff->m_pLinkRight = nullptr;
+        Utils::DestroyGameEffect(pRightLink);
+    }
+
+    auto bLeftLinkValid = args.extract<int32_t>();
+    auto *pLeftLink = args.extract<CGameEffect*>();
+    if (bLeftLinkValid)
+        eff->m_pLinkLeft = pLeftLink;
+    else
+    {
+        eff->m_pLinkLeft = nullptr;
+        Utils::DestroyGameEffect(pLeftLink);
+    }
+
+    eff->m_nCasterLevel       = args.extract<int32_t>();
+    eff->m_bShowIcon          = args.extract<int32_t>();
+    eff->m_bExpose            = args.extract<int32_t>();
+    eff->m_nSpellId           = args.extract<int32_t>();
+    eff->m_oidCreator         = args.extract<ObjectID>();
+    eff->m_nExpiryTimeOfDay   = args.extract<int32_t>();
+    eff->m_nExpiryCalendarDay = args.extract<int32_t>();
+    eff->m_fDuration          = args.extract<float>();
+    eff->m_nSubType           = args.extract<int32_t>();
+    eff->m_nType              = args.extract<int32_t>();
+
+    if (bLeftLinkValid || bRightLinkValid)
+        eff->UpdateLinked();
+
+    return eff;
+}
+
+// 1, for the script side to learn once a load that this build has PackEffect
+// above, and to call NWNX_Effect's where it does not.
+NWNX_EXPORT ArgumentStack GetPackEffectSupported(ArgumentStack&&)
+{
+    return 1;
+}
+
 // ---- Read-only inventories of other creatures ----
 //
 // A player's "other inventory" panel (CNWSPlayer::m_pOtherInventoryGUI) exists

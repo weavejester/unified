@@ -166,6 +166,19 @@ file and the next `canon` merge would take the fix with it.
 State is per-session, matching the engine flag; the module keeps the player's preference in the PC
 local `IS_FORCE_WALK_ON` and re-pushes it from `pw_mod_enter.nss` on login.
 
+### PackEffect
+
+`NWNX_Risenholm_PackEffect(e)` replaces `NWNX_Effect_PackEffect`, which leaks. Upstream's pops both
+link effects off the argument stack and keeps each only when its `bLink*Valid` flag is set; one it
+does not keep is never freed. An effect with no links comes out of `NWNX_Effect_UnpackEffect` with
+two empty ones, so unpacking and repacking it to change a field lost two `CGameEffect`s, about 675
+bytes, every time. On production that was a quarter of the heap the server grew until it ran out of
+memory (2026-12-21). This version frees them, and is otherwise the same field for field.
+
+Use this, not the Effect version, and do not fix `Plugins/Effect` instead, for the same reason as
+SetAlwaysWalk above. `GetPackEffectSupported` returns 1; the script wrapper asks it once a load and
+calls NWNX_Effect's version on a build that lacks it.
+
 ### RefreshPlayerListEntry
 
 `NWNX_Risenholm_RefreshPlayerListEntry(oCreature)` re-sends the player-list entry of the player

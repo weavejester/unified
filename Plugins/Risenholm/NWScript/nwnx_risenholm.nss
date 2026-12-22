@@ -4,6 +4,7 @@
 /// @file nwnx_risenholm.nss
 
 #include "nwnx_consts"
+#include "nwnx_effect"
 
 const string NWNX_Risenholm = "NWNX_Risenholm"; ///< @private
 
@@ -350,6 +351,18 @@ object NWNX_Risenholm_CreateAfterimageGhost(object oCreature, location lLocation
 /// @param oCreature The creature.
 /// @param bWalk TRUE to force walking, FALSE to hand the flag back to whatever else wants it.
 void NWNX_Risenholm_SetAlwaysWalk(object oCreature, int bWalk = TRUE);
+
+/// @brief Convert an unpacked effect back into an effect, as NWNX_Effect_PackEffect does.
+/// @note Use this and NOT NWNX_Effect_PackEffect, which loses two effects on every call for an
+/// effect with no links: it drops whichever link the struct marks as not valid without freeing
+/// it, and an unpacked effect with no links carries two of them. About 675 bytes a call, and on
+/// prod a quarter of the heap the server grew until it ran out of memory (2026-12-21). See the
+/// PackEffect section of Risenholm.cpp. The fields and their order are NWNX_Effect's own.
+/// @note On a plugin built before 2026-12-22 this calls NWNX_Effect's version, leak and all:
+/// a call to a function the build lacks would give back an empty effect.
+/// @param e The unpacked effect, from NWNX_Effect_UnpackEffect.
+/// @return The effect.
+effect NWNX_Risenholm_PackEffect(struct NWNX_EffectUnpacked e);
 
 /// @brief Re-send the player-list entry of the player driving or owning oCreature to every client.
 /// @note Call after possession changes what a player drives. Clients match a chat line to a player
@@ -939,6 +952,27 @@ void NWNX_Risenholm_SetAlwaysWalk(object oCreature, int bWalk = TRUE)
     NWNXPushInt(bWalk);
     NWNXPushObject(oCreature);
     NWNXCall(NWNX_Risenholm, "SetAlwaysWalk");
+}
+
+effect NWNX_Risenholm_PackEffect(struct NWNX_EffectUnpacked e)
+{
+    // 1 where the plugin has it, 2 where it is an older build. Asked before
+    // anything is pushed, since the question is an NWNX call of its own.
+    object oModule = GetModule();
+    int nLive      = GetLocalInt(oModule, "NWNX_RISENHOLM_PACKEFFECT");
+
+    if (nLive == 0)
+    {
+        NWNXCall(NWNX_Risenholm, "GetPackEffectSupported");
+        nLive = NWNXPopInt() ? 1 : 2;
+
+        SetLocalInt(oModule, "NWNX_RISENHOLM_PACKEFFECT", nLive);
+        WriteTimestampedLogEntry("Effects packed without the leak: " + (nLive == 1 ? "on" : "off (older plugin)"));
+    }
+
+    __NWNX_Effect_ResolvePack(e);
+    NWNXCall(nLive == 1 ? NWNX_Risenholm : NWNX_Effect, "PackEffect");
+    return NWNXPopEffect();
 }
 
 void NWNX_Risenholm_RefreshPlayerListEntry(object oCreature)
