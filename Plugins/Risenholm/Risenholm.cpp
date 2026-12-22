@@ -12548,3 +12548,244 @@ NWNX_EXPORT ArgumentStack SetCastData(ArgumentStack&& args)
 
     return {};
 }
+
+// ---------------------------------------------------------------------------
+// Memory the engine and NWNX_Optimizations lose
+// ---------------------------------------------------------------------------
+//
+// Found 2026-12-22 by walking every malloc chunk of the production server and
+// looking for those nothing points to. 19 hours into a run it had lost 241 MB:
+// 135 to NWNX_Effect's PackEffect (see PackEffect above), and the rest nearly
+// all to the four below. Each frees what was lost and changes nothing else,
+// and each has a switch, on unless set to n.
+static bool GetFreeLostMemory(const char *sSwitch, const char *sWhat)
+{
+    const bool bOn = Config::Get<bool>(sSwitch, true);
+    LOG_INFO("Free %s: %s", sWhat, bOn ? "on" : "off");
+    return bOn;
+}
+
+// 1. RemoveItemProperty. The command pops its own copy of the item property,
+// reads the id from it, clears the register that held it to use as "found
+// nothing yet", and never frees it, except when the item is not valid. So
+// every call lost a CGameEffect, its integers, and its tag. About 3,000 an hour
+// on production, nine in ten of them weapon oils: refreshing an oil removes a
+// property for each race it covers.
+//
+// The engine's own command (8193.37, read from the disassembly) with that copy
+// freed on every path. As there, every applied effect with the id is hidden
+// from scripts at once, and the last one found goes to the item's queued
+// RemoveEffect event.
+static Hooks::Hook s_RemoveItemPropertyHook = []() -> Hooks::Hook
+{
+    if (!GetFreeLostMemory("FREE_REMOVED_ITEMPROPERTIES", "the copies RemoveItemProperty is given"))
+        return nullptr;
+
+    return Hooks::HookFunction(&CNWSVirtualMachineCommands::ExecuteCommandRemoveItemProperty,
+        +[](CNWSVirtualMachineCommands *pThis, int32_t, int32_t) -> int32_t
+        {
+            auto *pVM = Globals::VirtualMachine();
+            ObjectID oidItem = Constants::OBJECT_INVALID;
+            CGameEffect *pCopy = nullptr;
+
+            if (!pVM->StackPopObject(&oidItem) ||
+                !pVM->StackPopEngineStructure(Constants::VMStructure::ItemProperty, (void**)&pCopy))
+                return Constants::VMError::StackUnderflow;
+
+            if (!pCopy)
+                return Constants::VMError::Success;
+
+            SCOPEGUARD(Utils::DestroyGameEffect(pCopy));
+
+            auto *pItem = Utils::AsNWSItem(Utils::GetGameObject(oidItem));
+
+            if (!pItem)
+                return Constants::VMError::Success;
+
+            CGameEffect *pApplied = nullptr;
+
+            for (auto *pEffect : pItem->m_appliedEffects)
+            {
+                if (pEffect->m_nID == pCopy->m_nID)
+                {
+                    pEffect->m_bExpose = false;
+                    pApplied = pEffect;
+                }
+            }
+
+            if (pApplied)
+            {
+                Globals::AppManager()->m_pServerExoApp->GetServerAIMaster()->AddEventDeltaTime(0, 0,
+                    pThis->m_oidObjectRunScript, oidItem, Constants::AIMasterEvent::RemoveEffect, pApplied);
+            }
+
+            return Constants::VMError::Success;
+        }, Hooks::Order::Final);
+}();
+
+// 2. Keyboard movement. CNWSCreature::AIActionDrive gives the creature a new
+// one-point path, `new float[2]`, for every step it generates, over the
+// pointer to the last one. The old list is freed here once the new one is in.
+//
+// It must not be freed twice. Driving into a friend can reach
+// ResetWayPointData, which frees the list itself (BumpFriends, through an
+// associate's ClearAllActions; found by walking the call graph), so a reset of
+// the path being driven stands this down. Nothing else that frees the list,
+// PlotPathInArea and SmoothPointsOnPath, can be reached from there.
+static CPathfindInformation *s_pDrivePath = nullptr;
+static float *s_pDriveOldPoints = nullptr;
+
+static const bool s_bFreeDrivePaths = GetFreeLostMemory("FREE_DRIVE_PATHS", "the paths keyboard movement replaces");
+
+static Hooks::Hook s_DriveResetWayPointDataHook = !s_bFreeDrivePaths ? nullptr :
+    Hooks::HookFunction(&CPathfindInformation::ResetWayPointData,
+    +[](CPathfindInformation *pThis) -> void
+    {
+        if (pThis == s_pDrivePath)
+            s_pDriveOldPoints = nullptr;
+
+        s_DriveResetWayPointDataHook->CallOriginal<void>(pThis);
+    }, Hooks::Order::Early);
+
+static Hooks::Hook s_DriveActionHook = !s_bFreeDrivePaths ? nullptr :
+    Hooks::HookFunction(&CNWSCreature::AIActionDrive,
+    +[](CNWSCreature *pThis, CNWSObjectActionNode *pNode) -> uint32_t
+    {
+        auto *pPath = pThis->m_pcPathfindInformation;
+        const ObjectID oidSelf = pThis->m_idSelf;
+
+        s_pDrivePath = pPath;
+        s_pDriveOldPoints = pPath ? pPath->m_pfWayPoints : nullptr;
+
+        const auto nResult = s_DriveActionHook->CallOriginal<uint32_t>(pThis, pNode);
+
+        float *pOld = s_pDriveOldPoints;
+        s_pDrivePath = nullptr;
+        s_pDriveOldPoints = nullptr;
+
+        // Looked up again: the creature may not have outlived its own step.
+        if (pOld && Utils::AsNWSCreature(Utils::GetGameObject(oidSelf)) == pThis &&
+            pThis->m_pcPathfindInformation == pPath && pPath->m_pfWayPoints != pOld)
+        {
+            ::operator delete[](pOld);
+        }
+
+        return nResult;
+    }, Hooks::Order::Early);
+
+// 3. Path searches that run out of time. CNWTileSurfaceMesh::IntraTileDFS
+// parks the lists it was working through, one for each level it was deep, in
+// the creature's CPathfindInformation, to carry on next time.
+// Carrying on, it lowers m_nFirstTileFValueAlternativeSize to the level it is
+// at, and DeleteFirstTileFValueAlternatives frees only up to that. Any list
+// still parked above it was lost with the array. A filled slot always owns its
+// list (taking one out clears the slot), so the rest of the array, up to the
+// size it was made with, is freed first.
+static std::unordered_map<CPathfindInformation*, int32_t> s_ParkedSearchSize;
+
+static const bool s_bFreeParkedSearches =
+    GetFreeLostMemory("FREE_PARKED_SEARCHES", "path searches given up half way");
+
+static Hooks::Hook s_CreateParkedSearchHook = !s_bFreeParkedSearches ? nullptr :
+    Hooks::HookFunction(&CPathfindInformation::CreateFirstTileFValueAlternatives,
+    +[](CPathfindInformation *pThis, int32_t nSize) -> void
+    {
+        s_CreateParkedSearchHook->CallOriginal<void>(pThis, nSize);
+        s_ParkedSearchSize[pThis] = nSize;
+    }, Hooks::Order::Early);
+
+static Hooks::Hook s_DeleteParkedSearchHook = !s_bFreeParkedSearches ? nullptr :
+    Hooks::HookFunction(&CPathfindInformation::DeleteFirstTileFValueAlternatives,
+    +[](CPathfindInformation *pThis) -> void
+    {
+        if (auto it = s_ParkedSearchSize.find(pThis); it != s_ParkedSearchSize.end())
+        {
+            if (auto **pLists = pThis->m_pcFirstTileFValueComputedAlternatives)
+            {
+                for (int32_t i = std::max(0, pThis->m_nFirstTileFValueAlternativeSize); i < it->second; i++)
+                {
+                    ::operator delete[](pLists[i]);
+                    pLists[i] = nullptr;
+                }
+            }
+
+            s_ParkedSearchSize.erase(it);
+        }
+
+        s_DeleteParkedSearchHook->CallOriginal<void>(pThis);
+    }, Hooks::Order::Early);
+
+// 4. What a player was last sent about each object. NWNX_Optimizations'
+// LUO_LOOKUP takes every CLastUpdateObject off the player's own list, which the
+// engine frees with the player, and keeps it in a table of its own. When the
+// player goes it deletes the table, and the table does not free what is in it:
+// about 52 records a logout. Fixed here and not in Plugins/Optimizations, which
+// is upstream's (canon has the same code as of 2026-12-22).
+//
+// The records are noted as the engine makes them. Order::Late, because the
+// lookup's own caller goes straight past any hook set earlier than its own.
+// The table is gone by the time CNWSPlayer's destructor returns, so whatever
+// is still noted for that player has no owner left.
+static std::unordered_map<CLastUpdateObject*, CNWSPlayer*> s_UpdateRecordOwner;
+
+//
+// This rests on seeing every record destroyed: one that went unseen would be
+// freed again at logout. Everything that destroys one, in the engine and in
+// the lookup, calls this destructor (8193.37), and without it none of this
+// runs.
+static void *s_pUpdateRecordDestructor = dlsym(RTLD_DEFAULT, "_ZN17CLastUpdateObjectD1Ev");
+
+static const bool s_bFreeUpdateRecords = []() -> bool
+{
+    if (!GetFreeLostMemory("FREE_UPDATE_RECORDS", "a leaving player's last-update records"))
+        return false;
+
+    if (!s_pUpdateRecordDestructor)
+        LOG_ERROR("CLastUpdateObject's destructor not found; a leaving player's last-update records are still lost");
+
+    return s_pUpdateRecordDestructor != nullptr;
+}();
+
+static Hooks::Hook s_NoteUpdateRecordHook = !s_bFreeUpdateRecords ? nullptr :
+    Hooks::HookFunction(&CNWSMessage::CreateNewLastUpdateObject,
+    +[](CNWSMessage *pThis, CNWSPlayer *pPlayer, CNWSObject *pObject, uint32_t *pUpdates, uint32_t *pAppearanceUpdates)
+        -> CLastUpdateObject*
+    {
+        auto *pRecord = s_NoteUpdateRecordHook->CallOriginal<CLastUpdateObject*>(pThis, pPlayer, pObject, pUpdates,
+            pAppearanceUpdates);
+
+        if (pRecord)
+            s_UpdateRecordOwner[pRecord] = pPlayer;
+
+        return pRecord;
+    }, Hooks::Order::Late);
+
+static Hooks::Hook s_ForgetUpdateRecordHook = !s_bFreeUpdateRecords ? nullptr :
+    Hooks::HookFunction(s_pUpdateRecordDestructor,
+    (void*)+[](CLastUpdateObject *pThis) -> void
+    {
+        s_UpdateRecordOwner.erase(pThis);
+        s_ForgetUpdateRecordHook->CallOriginal<void>(pThis);
+    }, Hooks::Order::Early);
+
+static Hooks::Hook s_FreeUpdateRecordsHook = !s_bFreeUpdateRecords ? nullptr :
+    Hooks::HookFunction(Functions::_ZN10CNWSPlayerD1Ev,
+    (void*)+[](CNWSPlayer *pThis) -> void
+    {
+        s_FreeUpdateRecordsHook->CallOriginal<void>(pThis);
+
+        std::vector<CLastUpdateObject*> lost;
+
+        for (const auto &[pRecord, pOwner] : s_UpdateRecordOwner)
+        {
+            if (pOwner == pThis)
+                lost.push_back(pRecord);
+        }
+
+        // The destructor's hook above takes each out of the map.
+        for (auto *pRecord : lost)
+            delete pRecord;
+
+        if (!lost.empty())
+            LOG_INFO("Freed %zu last-update records of a player who left", lost.size());
+    }, Hooks::Order::Earliest);

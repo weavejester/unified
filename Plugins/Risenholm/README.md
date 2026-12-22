@@ -652,6 +652,23 @@ through `ExecuteScript` or `ExecuteScriptChunk`, carries on. Any other exception
 before. Tested on dev 2026-12-11 with `JsonDump`, `SqlBindJson`, and a chunk. On unless
 `NWNX_RISENHOLM_SAFE_JSON_COMMANDS=n`.
 
+### Lost memory
+
+Not exports: hooks that free what the engine and NWNX_Optimizations allocate and then lose track of.
+Production ran out of memory every few days, and on 2026-12-22 a walk of its heap found 241 MB after
+19 hours that nothing pointed to. Over half was NWNX_Effect's (see PackEffect); these are the rest.
+Each changes nothing but the memory, and each is on unless its switch is `n`.
+
+| Switch (`NWNX_RISENHOLM_...`) | What was lost |
+|---|---|
+| `FREE_REMOVED_ITEMPROPERTIES` | The engine's `RemoveItemProperty` never frees the copy of the property it is given. One a call, mostly weapon oils being refreshed. The command is replaced, not wrapped. |
+| `FREE_DRIVE_PATHS` | Keyboard movement (`AIActionDrive`) gives the creature a new one-point path every step and drops the last. |
+| `FREE_PARKED_SEARCHES` | A path search that runs out of time parks its lists in `CPathfindInformation` to carry on later. One given up after it had partly carried on lost the lists above the level it had reached. |
+| `FREE_UPDATE_RECORDS` | `NWNX_OPTIMIZATIONS_LUO_LOOKUP` keeps each player's `CLastUpdateObject`s in its own table and does not free them when the player leaves, about 52 a logout. Logged as `Freed N last-update records`. |
+
+Tested on dev 2026-12-22 against the same build with each fix bypassed. The last was tested with a
+stand-in player made inside the server, not a real client.
+
 ### TURD crossover guard
 
 Not an export: a hook on `CNWSPlayer::DropTURD`. The engine (8193.37) makes a TURD for a leaving
