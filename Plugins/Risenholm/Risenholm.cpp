@@ -12789,3 +12789,38 @@ static Hooks::Hook s_FreeUpdateRecordsHook = !s_bFreeUpdateRecords ? nullptr :
         if (!lost.empty())
             LOG_INFO("Freed %zu last-update records of a player who left", lost.size());
     }, Hooks::Order::Earliest);
+
+// ---------------------------------------------------------------------------------------------
+// Off-hand items that are weapons to the client alone
+// ---------------------------------------------------------------------------------------------
+//
+// The client lets two items share a quickbar slot, equipping both at one press, only when each
+// passes CNWCCreature::CanDualWield. That takes the stock shields and the torch by their row
+// numbers (14, 15, 56, and 57), and anything else only if baseitems.2da gives it a WeaponType. So
+// a shield-slot item of our own (the Shield Gauntlet, the Parrying Dagger, and the censers) needs
+// a WeaponType in the 2da to pair with a weapon as a shield does.
+//
+// The server reads the same column, and there it makes the item a second weapon: the two-weapon
+// attack penalty on the main hand (GetAttackModifierVersus, GetMeleeAttackBonus), and off-hand
+// attacks too unless its WeaponWield is 7 (CalculateOffHandAttacks). So as the server loads the
+// 2da, every item that can only go in the off hand has its WeaponType put back to None, which is
+// what the stock shields and the torch have. (Read from the disassembly of 8193.37, 2026-12-22.)
+
+static Hooks::Hook s_LoadBaseItemsHook = Hooks::HookFunction(&CNWBaseItemArray::Load,
+    +[](CNWBaseItemArray *pThis) -> void
+    {
+        s_LoadBaseItemsHook->CallOriginal<void>(pThis);
+
+        for (int32_t nBaseItem = 0; nBaseItem < pThis->m_nNumBaseItems; nBaseItem++)
+        {
+            auto *pBaseItem = pThis->GetBaseItem(nBaseItem);
+
+            if (pBaseItem && pBaseItem->m_nWeaponType &&
+                pBaseItem->m_nEquipableSlots == Constants::EquipmentSlot::LeftHand)
+            {
+                LOG_INFO("Base item %d only goes in the off hand: WeaponType %d is the client's alone",
+                    nBaseItem, (int)pBaseItem->m_nWeaponType);
+                pBaseItem->m_nWeaponType = 0;
+            }
+        }
+    }, Hooks::Order::Early);

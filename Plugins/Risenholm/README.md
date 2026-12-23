@@ -1116,6 +1116,19 @@ for fifty players. The local is set here directly, with no script run, since an 
 hundreds of placeables at a time. Checked on dev (2026-10-22): an awning made by script set it at
 once, a barrel did not, and the awning's `DestroyObject` set it again.
 
+### Off-hand items that share a quickbar slot with a weapon
+
+The client puts two items on one quickbar slot only if both pass `CNWCCreature::CanDualWield`: the
+stock shields and the torch by row number, anything else by having a `WeaponType` in
+`baseitems.2da`. A shield-slot item of the module's own therefore needs a `WeaponType` there. The
+server reads the same column as a second weapon, with the two-weapon attack penalty and, unless
+`WeaponWield` is 7, off-hand attacks. So a hook on `CNWBaseItemArray::Load` puts `WeaponType` back to
+0, in the server's memory only, for every base item whose `EquipableSlots` is the off hand alone
+(`0x00020`), and logs each one. `Get2DAString` still reads the 2da's own value.
+
+**A `baseitems.2da` that gives such an item a `WeaponType` must not go live before a plugin with
+this hook**, or its users take the two-weapon penalty.
+
 ### RPC listener
 
 A small HTTP listener inside the server process, so that something outside the game (Wellkeeper)
