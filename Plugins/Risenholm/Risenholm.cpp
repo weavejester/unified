@@ -12805,6 +12805,14 @@ static Hooks::Hook s_FreeUpdateRecordsHook = !s_bFreeUpdateRecords ? nullptr :
 // attacks too unless its WeaponWield is 7 (CalculateOffHandAttacks). So as the server loads the
 // 2da, every item that can only go in the off hand has its WeaponType put back to None, which is
 // what the stock shields and the torch have. (Read from the disassembly of 8193.37, 2026-12-22.)
+//
+// CanDualWield answers 2, not 1, for an item with a RangedWeapon in the 2da, and SetButtonItem then
+// pairs it with those four rows alone, so a sling or a thrown weapon would still not pair with an
+// off-hand item of ours. Their rows leave RangedWeapon blank for that reason. The client's own code
+// reads it nowhere else but the character select page; the server goes by it for range, attack
+// bonus, and ammunition, so here it is filled in with the stock value: a thrown weapon's own row
+// number, and the bullets' for a sling. The bows and crossbows keep theirs in the 2da: they take
+// both hands, and never pair. (Same disassembly, 2026-12-23.)
 
 static Hooks::Hook s_LoadBaseItemsHook = Hooks::HookFunction(&CNWBaseItemArray::Load,
     +[](CNWBaseItemArray *pThis) -> void
@@ -12821,6 +12829,15 @@ static Hooks::Hook s_LoadBaseItemsHook = Hooks::HookFunction(&CNWBaseItemArray::
                 LOG_INFO("Base item %d only goes in the off hand: WeaponType %d is the client's alone",
                     nBaseItem, (int)pBaseItem->m_nWeaponType);
                 pBaseItem->m_nWeaponType = 0;
+            }
+
+            // WeaponWield 10 is a sling, 11 a thrown weapon.
+            if (pBaseItem && !pBaseItem->m_nWeaponRanged &&
+                (pBaseItem->m_nWeaponWield == 10 || pBaseItem->m_nWeaponWield == 11))
+            {
+                pBaseItem->m_nWeaponRanged = pBaseItem->m_nWeaponWield == 11 ? nBaseItem : (int)Constants::BaseItem::Bullet;
+                LOG_INFO("Base item %d is a ranged weapon to the server alone: RangedWeapon set to %d",
+                    nBaseItem, (int)pBaseItem->m_nWeaponRanged);
             }
         }
     }, Hooks::Order::Early);

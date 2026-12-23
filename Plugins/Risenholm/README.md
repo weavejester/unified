@@ -1126,8 +1126,14 @@ server reads the same column as a second weapon, with the two-weapon attack pena
 0, in the server's memory only, for every base item whose `EquipableSlots` is the off hand alone
 (`0x00020`), and logs each one. `Get2DAString` still reads the 2da's own value.
 
-**A `baseitems.2da` that gives such an item a `WeaponType` must not go live before a plugin with
-this hook**, or its users take the two-weapon penalty.
+The client pairs an item with a `RangedWeapon` with the stock shields and the torch alone. So that
+slings and thrown weapons pair with our off-hand items too, their rows leave the column blank, and
+the same hook fills it in on the server: with the row's own number for a thrown weapon (`WeaponWield`
+11), and the bullets' (27) for a sling (`WeaponWield` 10). A row that still has a value keeps it.
+
+**A `baseitems.2da` that relies on either half must not go live before a plugin with it.** Without
+the first, users of those off-hand items take the two-weapon penalty. Without the second, slings and
+thrown weapons are not ranged weapons to the server at all.
 
 ### RPC listener
 
