@@ -11544,6 +11544,161 @@ static Hooks::Hook s_NetGuardHook = Hooks::HookFunction(&CNetLayer::UpdateStatus
     }, Hooks::Order::Late);
 
 // ---------------------------------------------------------------------------
+// Messages to nobody
+// ---------------------------------------------------------------------------
+//
+// A message to PLAYERID_INVALIDID is queued for every EMPTY player slot. Each
+// netlayer window not in use has that id, and CNetLayerInternal::
+// PacketizeSmallMessageToPlayer gives a message to every window whose player
+// id is the one asked for, in use or not. Nothing takes those frames out again
+// until somebody connects into the slot, so each such message costs a piece of
+// some 220 frames of the one store all players share (see Stuck client guard,
+// which cannot see them: it looks at windows in use).
+//
+// The engine's audio stream commands send them. CServerExoApp::
+// GetPlayerIDByGameObjectID gives PLAYERID_INVALIDID (-2) for an object no
+// player is driving, and ExecuteCommandAudioStreamManagement checks for -1.
+// GetFirstPC and GetNextPC return a player's own character even while they
+// drive another creature, so every step of the rain's fade sent one for each
+// player driving an Intruder whose character lay in the rain. Production,
+// 2026-12-24: 12,284 of the store's 16,384 frames, all of them pw_rainlight's,
+// after 3.7 days up, with the store 90% full. Full, it stops every player's
+// input.
+//
+// So a message to PLAYERID_INVALIDID goes nowhere, and the script that sent it
+// is logged the first time. Everything the game sends a player comes through
+// CNetLayer::SendMessageToPlayer, which only hands it on to CNetLayerInternal's
+// (hooked here, as the wrapper is 15 bytes and one jump).
+//
+// On unless NWNX_RISENHOLM_DROP_UNADDRESSED=n.
+static Hooks::Hook s_UnaddressedHook = []() -> Hooks::Hook
+{
+    if (!Config::Get<bool>("DROP_UNADDRESSED", true))
+    {
+        LOG_INFO("Messages to nobody: left to the engine");
+        return nullptr;
+    }
+
+    void *pSend = dlsym(RTLD_DEFAULT, "_ZN17CNetLayerInternal19SendMessageToPlayerEjPhjj");
+    if (!pSend)
+    {
+        LOG_ERROR("Messages to nobody: CNetLayerInternal::SendMessageToPlayer not found; they are left to the engine");
+        return nullptr;
+    }
+
+    LOG_INFO("Messages to nobody: dropped");
+    return Hooks::HookFunction(pSend,
+        (void*)+[](void *pInternal, uint32_t nPlayerId, uint8_t *pData, uint32_t nSize, uint32_t nFlags) -> BOOL
+        {
+            if (nPlayerId != Constants::PLAYERID_INVALIDID)
+                return s_UnaddressedHook->CallOriginal<BOOL>(pInternal, nPlayerId, pData, nSize, nFlags);
+
+            static std::set<std::string> s_logged;
+            const std::string sScript = GetNuiCallingScript();
+            if (s_logged.insert(sScript).second)
+                LOG_WARNING("Messages to nobody: dropped one from %s, type %u/%u, %u bytes (logged once for each script)",
+                    sScript.c_str(), nSize > 1 ? pData[1] : 0, nSize > 2 ? pData[2] : 0, nSize);
+
+            return false;
+        }, Hooks::Order::Early);
+}();
+
+// ---------------------------------------------------------------------------
+// Send window doubling
+// ---------------------------------------------------------------------------
+//
+// A window holds the frames it has sent and not had acknowledged in
+// m_pOutgoingBuffers, each at its sequence number modulo
+// m_nOutgoingNumBuffers. Three resend timeouts in a row halve that number (16,
+// 8, 4), and CutOutgoingBufferSize moves the frames in flight to their new
+// places. A hundred clean acknowledgements double it again, and
+// CNetLayerWindow::DoubleOutgoingBufferSize moves nothing. FrameTimeout, its
+// only caller, does not wait for the window to be empty either.
+//
+// So a frame in flight whose place changes is lost track of. Its
+// acknowledgement (FrameReceive) looks in the new place, finds the id of some
+// frame sent long before, and releases THAT: the frame in flight is never
+// released, and if the old id has since been given to another player's frame,
+// theirs is freed while it still waits to go, and given away again. That player
+// is sent somebody else's frame in place of their own. Should theirs have been
+// compressed, their client's zlib history is short of it from then on, and
+// later text that refers back past the gap comes out as other text of the same
+// length. Nothing checks it, as a stream flushed for each message never reaches
+// its checksum.
+//
+// Production, 2026-12-24, after 3.7 days up: 2,445 frames no window referred
+// to, every one of them outgoing, and every one with a sequence number whose
+// place moves when 4 doubles to 8 or 8 to 16. That evening a player's client
+// was sent a window's "button_image" and read "button_i34</", which this would
+// explain, though nobody saw the frame itself go astray.
+//
+// Tried the same day with a real client through a relay (100 ms each way, 45%
+// loss for 3 s in every 15), a minute a run. Left to the engine: two runs, 10
+// doublings, 27 frames stranded, and one of the runs froze the player for good,
+// with the place of one frame in flight holding a later one. With this: two
+// runs, 12 doublings, none stranded, and no freeze.
+//
+// So the frames in flight are moved here, as CutOutgoingBufferSize does it. At
+// most m_nOutgoingNumBuffers are in flight, all at different places, and each
+// either stays or moves up by the old size into the half that was not in use,
+// so none lands on another. The sizes are powers of 2, so the sequence number
+// going from 65535 to 0 changes nothing. (The client has the same function and
+// the same bug for what it sends, which cannot be mended from here.)
+//
+// On unless NWNX_RISENHOLM_NET_WINDOW_FIX=n.
+namespace NetWindow
+{
+
+static constexpr uint32_t MOST_BUFFERS = 16;
+
+static_assert(offsetof(CNetLayerWindow, m_pOutgoingBuffers) == 0x64, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_pbTimeOutSet) == 0x84, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_pnTimeOut) == 0xc4, "CNetLayerWindow layout changed");
+static_assert(offsetof(CNetLayerWindow, m_nOutgoingNumBuffers) == 0x930, "CNetLayerWindow layout changed");
+
+static void Double(CNetLayerWindow *pWindow)
+{
+    const uint32_t nOld = pWindow->m_nOutgoingNumBuffers;
+    if (nOld == 0 || nOld >= MOST_BUFFERS)
+        return;
+
+    const uint32_t nNew = nOld * 2;
+
+    for (uint32_t nFrame = pWindow->m_nAckExpected; nFrame != pWindow->m_nNextFrameToSend; nFrame = (nFrame + 1) & 0xffff)
+    {
+        const uint32_t nFrom = nFrame % nOld;
+        const uint32_t nTo = nFrame % nNew;
+        if (nFrom == nTo)
+            continue;
+
+        pWindow->m_pOutgoingBuffers[nTo] = pWindow->m_pOutgoingBuffers[nFrom];
+        pWindow->m_pbTimeOutSet[nTo] = pWindow->m_pbTimeOutSet[nFrom];
+        pWindow->m_pnTimeOut[nTo] = pWindow->m_pnTimeOut[nFrom];
+        pWindow->m_pOutgoingBuffers[nFrom] = 0;
+        pWindow->m_pbTimeOutSet[nFrom] = false;
+        pWindow->m_pnTimeOut[nFrom] = 0;
+    }
+
+    pWindow->m_nOutgoingNumBuffers = nNew;
+}
+
+}
+
+static Hooks::Hook s_NetWindowHook = []() -> Hooks::Hook
+{
+    if (!Config::Get<bool>("NET_WINDOW_FIX", true))
+    {
+        LOG_INFO("Send window doubling: left to the engine");
+        return nullptr;
+    }
+
+    LOG_INFO("Send window doubling: frames in flight are moved");
+    return Hooks::HookFunction(&CNetLayerWindow::DoubleOutgoingBufferSize,
+        +[](CNetLayerWindow *pWindow) -> void { NetWindow::Double(pWindow); },
+        Hooks::Order::Final);
+}();
+
+// ---------------------------------------------------------------------------
 // The module's tag table, as a hash map
 // ---------------------------------------------------------------------------
 //

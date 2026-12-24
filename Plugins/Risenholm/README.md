@@ -530,6 +530,29 @@ tested on dev through a UDP relay that holds the server's frames back while pass
 and replays the client's last frame once it goes quiet, which also keeps the engine's timeout from
 ever firing, as on production. On unless `NWNX_RISENHOLM_NET_GUARD=n`.
 
+### Messages to nobody
+
+Not an export: a hook on `CNetLayerInternal::SendMessageToPlayer`, found by its exported symbol. The
+engine (8193.37) queues a message for `PLAYERID_INVALIDID` in every empty player slot, where it holds
+frames of the shared store (see Stuck client guard) until somebody connects into that slot. Its
+audio stream commands (`StartAudioStream`, `SetAudioStreamVolume`, and the rest) send such messages
+when given an object no player is driving, which includes a player's own character while they drive
+another creature, as `GetFirstPC` still returns it. On production on 2026-12-24 they held 12,284 of
+the 16,384 frames, and the store was 90% full. These messages are now dropped, with one warning for
+each script that sends them. On dev, one 30 s rain fade over a character whose player was driving
+another creature took 1,016 frames without this and none with it. On unless
+`NWNX_RISENHOLM_DROP_UNADDRESSED=n`.
+
+### Send window doubling
+
+Not an export: replaces `CNetLayerWindow::DoubleOutgoingBufferSize`. After three resend timeouts in a
+row the engine halves a player's send window, and after 100 clean acknowledgements it doubles it
+again, but without moving the frames in flight to their new places. Those frames are then never
+released, and old frame ids, which may by now belong to another player's frames, are released in
+their stead. That fills the shared store, can freeze the player's connection for good, and can send
+one player another's frame. The frames in flight are now moved. The comment in `Risenholm.cpp` has
+the detail and the tests. On unless `NWNX_RISENHOLM_NET_WINDOW_FIX=n`.
+
 ### UDP receive buffer
 
 Not an export: done from the same `CNetLayer::UpdateStatusLoop` hook as the stuck client guard,
