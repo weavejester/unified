@@ -29,6 +29,7 @@
 #include "External/subprocess.hpp"
 #include "API/CNWSPlayer.hpp"
 #include "API/CNWSStore.hpp"
+#include <list>
 #include <cmath>
 #include <dlfcn.h>
 #include <unordered_map>
@@ -3148,23 +3149,157 @@ NWNX_EXPORT ArgumentStack SetPCLikeStatus(ArgumentStack&& args)
     return {};
 }
 
-// Re-send the player-list entry of the player driving (or owning) a creature, so
-// the object id stored in every client's copy tracks what that player is driving
-// right now.
+// -----------------------------------------------------------------------------
+// A player who is driving something else, as other clients know them
 //
-// A chat line carries nothing but the speaker's object id and the text. The
-// client turns that id into a player by searching its OWN copy of the player
-// list (CClientExoApp::GetPlayerByGameObjectID, matching CNWCPlayer+0x34), and
-// builds the clickable reply portrait beside the line only on a hit; clicking it
-// fills the chat bar with /tp "<player name>". That +0x34 is written from the
-// object id in a SendServerToPlayerPlayerList_Add/_All entry, which is the
-// player's m_oidNWSObject at the moment of sending -- and the engine sends those
-// only when a player enters the module. Possession moves m_oidNWSObject onto the
-// possessed creature, every line the player sends from then on is stamped with
-// that creature's id, and no client can match it: no portrait, so a tell from a
-// Scar Intruder cannot be answered by clicking it, which gives the invasion away
-// out of character. Read from the 8193.37 server and Linux client disassembly,
-// 2026-09-23.
+// A client knows which creatures are players only from its own copy of the
+// player list: CClientExoApp::GetPlayerByGameObjectID searches it for the
+// object id each row came with (CNWCPlayer+0x34). A creature that is on no row
+// is an NPC to it. It gets the Talk cursor (GetFeedbackInfoOnCreature), a click
+// on it starts a conversation (PerformDefaultActionOnCreature), and its radial
+// offers a conversation and no Barter (CGuiCreatureMenu::InitCommandRadialMenu).
+// A line of chat gets its clickable reply portrait by the same search, for the
+// speaker's id (HandleServerToPlayerChat).
+//
+// The engine fills the row from CNWSPlayer::m_oidNWSObject, the creature the
+// player is driving as the row is sent, and sends one only as somebody enters
+// the module, or, through NWNX_Rename, as a name changes. So a possession left
+// everybody with the right row, the body's, until something sent another, and a
+// tell from the possessed creature matched none and had no portrait.
+//
+// From 2026-09-23 RefreshPlayerListEntry was called to send the row again after
+// an Intruder's possession, naming the Intruder. That mended the portrait and
+// broke the body, which was then on no row: anyone could tell a player was away
+// Intruding by the Talk cursor on their character and the missing Barter
+// (reported 2026-12-27). It also made the Intruder a player, to its victims.
+//
+// So it is the other way about. While a player is driving something else,
+// every other client's row for them names their own character, whatever sends
+// it, and a tell they send comes from their own character too, under its name.
+// Their own client is the exception. It keeps its own row on what it is driving
+// (HandleServerToPlayerCreatureUpdate_ControlObject), and finds the row by that
+// id when it is moved to another creature (HandleServerToPlayerUpdate_
+// PlayerInfo), so it is always sent the driven creature.
+//
+// Whether a creature looks hostile does not come from the row: the server sends
+// that with the creature (CNWCCreature+0x3a8), so an Intruder off the list is
+// as red as before. Client functions read from the 8193.37 Linux disassembly,
+// 2026-12-27.
+
+// The player's own character, if they are driving something else.
+static CNWSCreature *GetBodyLeftBehind(CNWSPlayer *pPlayer)
+{
+    if (!pPlayer || pPlayer->m_oidPCObject == pPlayer->m_oidNWSObject)
+        return nullptr;
+
+    auto *pBody = Globals::AppManager()->m_pServerExoApp->GetCreatureByGameObjectID(pPlayer->m_oidPCObject);
+    return pBody && pBody->m_pStats ? pBody : nullptr;
+}
+
+// For as long as one of these lasts, the engine takes the player to be in their
+// own character. Only for writing a message: nothing else may run meanwhile.
+class AsOwnCharacter
+{
+public:
+    explicit AsOwnCharacter(CNWSPlayer *pPlayer)
+        : m_pPlayer(GetBodyLeftBehind(pPlayer) ? pPlayer : nullptr)
+    {
+        if (!m_pPlayer)
+            return;
+
+        m_oidDriven               = m_pPlayer->m_oidNWSObject;
+        m_pPlayer->m_oidNWSObject = m_pPlayer->m_oidPCObject;
+    }
+
+    ~AsOwnCharacter()
+    {
+        if (m_pPlayer)
+            m_pPlayer->m_oidNWSObject = m_oidDriven;
+    }
+
+    AsOwnCharacter(const AsOwnCharacter&) = delete;
+    AsOwnCharacter& operator=(const AsOwnCharacter&) = delete;
+
+private:
+    CNWSPlayer *m_pPlayer;
+    ObjectID    m_oidDriven = Constants::OBJECT_INVALID;
+};
+
+// A tell from a player who is driving something else comes from their own
+// character. The message carries the name of the creature it is from, so it
+// showed the possessed creature's. Not for a DM, who may mean to speak as the
+// creature, nor the copy the engine sends back to the sender, whose own row is
+// on the creature. NWNX_Chat's event, further out, still names the creature as
+// the sender.
+//
+// Two hooks, either side of NWNX_Rename's, which puts the character's names on
+// for whoever the tell is to (a disguise included). It looks the player up by
+// the speaker's id, then takes the creature from the player. The lookup may be
+// NWNX_Optimizations' table (PLAYER_LOOKUP, which we run with), kept by
+// CNWSPlayer::SetGameObject and so still under the driven creature here, or the
+// engine's own search, which goes by the field AsOwnCharacter has just changed.
+// So Rename gets whichever id finds the player, and the message the character's.
+static ObjectID s_oidTellFrom = Constants::OBJECT_INVALID;
+
+static Hooks::Hook s_TellFromOwnCharacterHook = Hooks::HookFunction(&CNWSMessage::SendServerToPlayerChat_Tell,
+    +[](CNWSMessage *pThis, uint32_t nTarget, ObjectID oidSpeaker, CExoString sMessage) -> int32_t
+    {
+        auto *pServer  = Globals::AppManager()->m_pServerExoApp;
+        auto *pSpeaker = pServer->GetClientObjectByObjectId(oidSpeaker);
+        if (!pSpeaker || pSpeaker->m_nPlayerID == nTarget || pSpeaker->GetIsDM() || !GetBodyLeftBehind(pSpeaker))
+            return s_TellFromOwnCharacterHook->CallOriginal<int32_t>(pThis, nTarget, oidSpeaker, sMessage);
+
+        AsOwnCharacter own(pSpeaker);
+        s_oidTellFrom = pSpeaker->m_oidPCObject;
+        if (pServer->GetClientObjectByObjectId(s_oidTellFrom) == pSpeaker)
+            oidSpeaker = s_oidTellFrom;
+
+        auto bSent = s_TellFromOwnCharacterHook->CallOriginal<int32_t>(pThis, nTarget, oidSpeaker, sMessage);
+        s_oidTellFrom = Constants::OBJECT_INVALID;
+        return bSent;
+    }, Hooks::Order::Earliest);
+
+static Hooks::Hook s_TellWrittenAsOwnCharacterHook = Hooks::HookFunction(&CNWSMessage::SendServerToPlayerChat_Tell,
+    +[](CNWSMessage *pThis, uint32_t nTarget, ObjectID oidSpeaker, CExoString sMessage) -> int32_t
+    {
+        if (s_oidTellFrom != Constants::OBJECT_INVALID)
+            oidSpeaker = s_oidTellFrom;
+
+        return s_TellWrittenAsOwnCharacterHook->CallOriginal<int32_t>(pThis, nTarget, oidSpeaker, sMessage);
+    }, Hooks::Order::Late);
+
+// Barter with a character whose player is driving something else answers "busy".
+// The engine says so itself while the driven creature is the character's
+// familiar, as NWNX_Player makes it. If that link has been lost, it goes on to
+// read the character's player without looking whether there is one, and the
+// server crashes (CNWSCreature::StartBarter, 8193.37 disassembly).
+static Hooks::Hook s_BarterWithNobodyHook = Hooks::HookFunction(&CNWSCreature::StartBarter,
+    +[](CNWSCreature *pThis, ObjectID oidTarget, ObjectID oidItem, BOOL bFromActionQueue) -> int32_t
+    {
+        constexpr uint8_t BARTER_START      = 1;
+        constexpr uint8_t RECIPIENT_IS_BUSY = 2;    // CNWSBarter::STARTBARTER_REJECTION_BUSYRECIPIENT
+
+        auto *pServer    = Globals::AppManager()->m_pServerExoApp;
+        auto *pTarget    = pServer->GetCreatureByGameObjectID(oidTarget);
+        auto *pInitiator = pServer->GetClientObjectByObjectId(pThis->m_idSelf);
+
+        if (pInitiator && pTarget && pTarget->m_pStats && pTarget->m_pStats->m_bIsPC &&
+            !pServer->GetClientObjectByObjectId(oidTarget))
+        {
+            pServer->GetNWSMessage()->SendServerToPlayerBarterReject(pInitiator->m_nPlayerID, BARTER_START,
+                                                                     RECIPIENT_IS_BUSY, oidTarget);
+            return false;
+        }
+
+        return s_BarterWithNobodyHook->CallOriginal<int32_t>(pThis, oidTarget, oidItem, bFromActionQueue);
+    }, Hooks::Order::Early);
+
+// Re-send the player-list entry of the player driving (or owning) a creature to
+// every client. It names the player's own character (above), so it changes
+// nothing that is already right. pw_inc_invader still calls it after a
+// possession, for NWNX_Rename: that will not rename a creature a player drives
+// (Impersonate, on an Intruder) until an Add has been sent with them driving it
+// (m_RenameAddedToPlayerList).
 //
 // Safe at any point after the player has entered the module (NWNX_Rename warns
 // against sending the list before the engine's own first Add). The client's
@@ -3536,23 +3671,58 @@ static Hooks::Hook s_CharacterListStartHook = Hooks::HookFunction(&CNWSMessage::
 static Hooks::Hook s_PlayerListAddHook = Hooks::HookFunction(&CNWSMessage::SendServerToPlayerPlayerList_Add,
     +[](CNWSMessage *pThis, PlayerID nTarget, CNWSPlayer *pPlayer) -> int32_t
     {
-        if (pPlayer && !PlayerListTargetIsDM(nTarget))
+        auto Send = [&](PlayerID nTo) -> int32_t
         {
-            auto nListId = PlayerListIdOf(pPlayer->m_nPlayerID);
-            if (nListId != pPlayer->m_nPlayerID)
-                return SendPlayerListAdd(pThis, nTarget, pPlayer, nListId);
+            if (pPlayer && !PlayerListTargetIsDM(nTo))
+            {
+                auto nListId = PlayerListIdOf(pPlayer->m_nPlayerID);
+                if (nListId != pPlayer->m_nPlayerID)
+                    return SendPlayerListAdd(pThis, nTo, pPlayer, nListId);
+            }
+
+            return s_PlayerListAddHook->CallOriginal<int32_t>(pThis, nTo, pPlayer);
+        };
+
+        // To everyone else, a player who is driving something else is their own
+        // character (see AsOwnCharacter).
+        if (!GetBodyLeftBehind(pPlayer) || nTarget == pPlayer->m_nPlayerID)
+            return Send(nTarget);
+
+        int32_t bSent;
+        {
+            AsOwnCharacter own(pPlayer);
+            bSent = Send(nTarget);
         }
 
-        return s_PlayerListAddHook->CallOriginal<int32_t>(pThis, nTarget, pPlayer);
+        // A broadcast that reached their own client has told it so too. Put it
+        // right. The one to DMs reaches only a DM's, and must not be sent to
+        // another player: NWNX_Rename puts no names on it, so their own row
+        // would take their login name.
+        if (nTarget == Constants::PLAYERID_ALL_PLAYERS || nTarget == Constants::PLAYERID_ALL_CLIENTS ||
+            (nTarget == Constants::PLAYERID_ALL_GAMEMASTERS && pPlayer->GetIsDM()))
+        {
+            Send(pPlayer->m_nPlayerID);
+        }
+
+        return bSent;
     }, Hooks::Order::Late);
 
 static Hooks::Hook s_PlayerListAllHook = Hooks::HookFunction(&CNWSMessage::SendServerToPlayerPlayerList_All,
     +[](CNWSMessage *pThis, CNWSPlayer *pObserver) -> int32_t
     {
+        const auto &players = Globals::AppManager()->m_pServerExoApp->GetPlayerList();
+
+        // Everyone but the player it goes to is their own character on it (see
+        // AsOwnCharacter), until this returns.
+        std::list<AsOwnCharacter> own;
+        for (auto *pPlayer : players)
+        {
+            if (pPlayer != pObserver && GetBodyLeftBehind(pPlayer))
+                own.emplace_back(pPlayer);
+        }
+
         if (!pObserver || pObserver->GetIsDM() || (s_PlayerListCurrentId.empty() && s_PlayerListGhosts.empty()))
             return s_PlayerListAllHook->CallOriginal<int32_t>(pThis, pObserver);
-
-        const auto &players = Globals::AppManager()->m_pServerExoApp->GetPlayerList();
 
         uint8_t nCount = 0;
         for (auto *pPlayer : players)

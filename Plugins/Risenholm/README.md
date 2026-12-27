@@ -181,14 +181,28 @@ calls NWNX_Effect's version on a build that lacks it.
 
 ### RefreshPlayerListEntry
 
-`NWNX_Risenholm_RefreshPlayerListEntry(oCreature)` re-sends the player-list entry of the player
-driving or owning `oCreature` to every client. Each client matches a chat line to a player through
-the object id in that entry, and the engine only sends it when a player enters the module, so once
-a player possesses something every line they send carries an object id no client recognises. The
-clickable reply portrait is then never built, and a tell from a Scar Intruder cannot be answered by
-clicking it. The client updates the existing row in place, and the name shown does not change.
-`pw_inc_invader.nss` calls it straight after possessing the Intruder and `pw_mod_unpossesa.nss`
-after every unpossession, which points the entry back at the PC body.
+A client knows which creatures are players only by the object id in each player-list entry. A
+creature on no entry is an NPC to it: Talk cursor, a conversation on a click, no Barter, and no
+clickable reply portrait on its chat lines. The engine writes the creature the player is driving,
+so any entry sent during a possession took the player's own character off the list, and everyone
+could see that its player was away (reported for Scar Intruders 2026-12-27).
+
+So while a player is driving something else, the plugin makes these name their own character:
+
+- every player-list message to anybody else, whoever sends it. Their own client is always sent the
+  creature they are driving, which it needs to follow them from one to another. After a broadcast
+  that would tell it otherwise, a second message puts it right.
+- every tell they send, name and all, so that the portrait on it can be clicked. A disguise
+  (NWNX_Rename) shows as it would from the character. Not a DM's.
+
+Barter with the body they left answers "busy". The engine says that itself while the driven creature
+is the character's familiar, which NWNX_Player makes it; without that link it crashed the server.
+
+None of this needs a call. `NWNX_Risenholm_RefreshPlayerListEntry(oCreature)` re-sends the entry of
+the player driving or owning `oCreature` to every client. `pw_inc_invader.nss` calls it straight
+after possessing the Intruder, because NWNX_Rename will not rename a creature a player drives
+(Impersonate) until an entry has been sent with them driving it, and `pw_mod_unpossesa.nss` after
+every unpossession.
 
 ### RefreshBodyParts
 

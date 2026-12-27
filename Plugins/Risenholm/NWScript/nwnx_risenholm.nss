@@ -365,10 +365,12 @@ void NWNX_Risenholm_SetAlwaysWalk(object oCreature, int bWalk = TRUE);
 effect NWNX_Risenholm_PackEffect(struct NWNX_EffectUnpacked e);
 
 /// @brief Re-send the player-list entry of the player driving or owning oCreature to every client.
-/// @note Call after possession changes what a player drives. Clients match a chat line to a player
-/// through the object id in this entry, which the engine only sends at login, so while a player is
-/// possessing something their lines get no clickable portrait and a tell from them cannot be
-/// answered by clicking it. The name shown in the player list does not change.
+/// @note The entry names the player's own character, whatever they are driving, so that others do
+/// not see the body they left as an NPC (Talk cursor, no Barter); their own client alone is told
+/// what they drive. The plugin sees to that for every list the server sends, and sends their tells
+/// from their own character, so this changes nothing others see. Call it after a possession all the
+/// same: NWNX_Rename will not rename what a player drives until an entry has been sent since they
+/// took it.
 /// @param oCreature The PC body, or the creature its player is driving.
 void NWNX_Risenholm_RefreshPlayerListEntry(object oCreature);
 
