@@ -872,6 +872,26 @@ stuck in the world, only to somewhere connected, and skipped any with the `NO_BU
 still let doors carry players off (2026-10-16), and was dropped. The module still sets `NO_BUDGE`
 on a Stocks prisoner (`pw_inc_stocks.nss`), which is now harmless.
 
+### No bumping through fences and walls
+
+A creature walking into an idle friend moves the friend out of its way
+(`CNWSCreature::BumpFriends`), to the first of several spots that passes `TestSafeLocationPoint`.
+That asks whether the spot is good to stand on, not whether the friend could get to it, and
+nothing on the way there is looked at but doors (and, for the later spots, tile walls between them
+and the walker's line). Two humans are put 1.1m apart and a placeable fence is 0.5m thick, so a
+player standing near one was put down on the far side of it, out of bounds, by whoever walked up.
+
+While a bump is being worked out, a hook on `TestSafeLocationPoint` also refuses a spot that has a
+wall, a placeable, or a closed door on the straight line to it from where the friend stands, and
+one that is still in the walker's way (the engine rounds some of them to 0.96m where 1m is needed,
+which moved the friend and stopped the walker as well). The engine then tries its next spot: around
+the first, the other side of the walker, and behind the walker. With none left nobody is moved, and
+the friend is in the way as anyone who may not be bumped is.
+
+Measured on a test server, 2026-12-26, runners coming up to bystanders beside Taking Stock's
+fences: 306 bystanders of 370 went through the fence without this, none with it. A bump takes about
+0.2ms (826 of them, 6ms at worst).
+
 ### No size limits on equipping
 
 The engine refuses a weapon more than one size category above the creature ("You are too small to

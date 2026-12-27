@@ -9069,6 +9069,109 @@ static Hooks::Hook s_BudgeCreaturesHook = Hooks::HookFunction(&CNWSArea::BudgeCr
 
 
 // ---------------------------------------------------------------------------
+// No bumping friends through fences and walls
+// ---------------------------------------------------------------------------
+//
+// A creature walking into an idle friend moves the friend out of its way
+// (CNWSCreature::BumpFriends, from both a clicked move and the keyboard's). It
+// tries a spot beside the walker's line on the side the friend is already on,
+// then around there, then the other side, then behind the walker, and
+// SetPositions the friend to the first that passes TestSafeLocationPoint.
+//
+// That asks whether the spot is good to stand on, not whether the friend could
+// get to it. For the first spot the engine looks only for a door in between;
+// for the rest it tests from the walker's line and not from the friend, and
+// never against placeables. The first spot is as far off the line as the two are
+// wide, 1.1m for two humans, and a fence is 0.5m thick: a bystander within
+// about a metre of one was put down on the far side of it, out of bounds.
+// Reported from Taking Stock, whose fences are placeables, with a player on
+// their way to a chest (2026-12-26). In that area on a test server, with a
+// runner coming up to a bystander beside a fence, 65 bystanders in 73 went
+// through it.
+//
+// So while a bump is being worked out, a spot is only good if the straight line
+// to it from where the friend stands is clear of walls, placeables, and closed
+// doors. Every spot the engine tries goes through TestSafeLocationPoint, so
+// refusing one there sends it on to the next. With none left the bump fails, as
+// the engine's own can, and the walker is stopped by the friend as by anyone it
+// may not bump.
+//
+// It must also be out of the walker's way. The engine measures the later spots
+// in steps it rounds down, and puts one human 0.96m to the side of another who
+// needs 1m: the friend was moved, and the walker's step refused all the same,
+// which ended their walk. With spots by the fence refused that came up in 8 more
+// runs of 115.
+//
+// TestDirectLine answers 1 for clear, -1 for a wall, -2 for a placeable or
+// door, and -3 for a creature, looked for last. Creatures are let by: the
+// walker is one, and stands between the friend and two of the spots.
+//
+// The two vectors are pointers for the reason given above for BudgeCreatures.
+// Read from the 8193.37 decompile and disassembly, 2026-12-26.
+struct BumpInProgress
+{
+    CNWSCreature *pFriend;
+    float fStartX, fStartY;     // the walker's own place: the engine moves it onto the line for the search
+    float fAlongX, fAlongY;     // the way it is walking, 0 0 when it is not
+    float fRoom;                // how far apart the two must be
+};
+
+static const BumpInProgress *s_pBump = nullptr;
+
+static Hooks::Hook s_BumpFriendsHook = Hooks::HookFunction(&CNWSCreature::BumpFriends,
+    +[](CNWSCreature *pThis, CNWSCreature *pFriend, const Vector *pStart, const Vector *pEnd) -> BOOL
+    {
+        if (!pFriend || !pFriend->m_pcPathfindInformation || !pThis->m_pcPathfindInformation)
+            return s_BumpFriendsHook->CallOriginal<BOOL>(pThis, pFriend, pStart, pEnd);
+
+        const float fX = pEnd->x - pStart->x;
+        const float fY = pEnd->y - pStart->y;
+        const float fLength = std::sqrt(fX * fX + fY * fY);
+
+        BumpInProgress bump;
+        bump.pFriend = pFriend;
+        bump.fStartX = pStart->x;
+        bump.fStartY = pStart->y;
+        bump.fAlongX = fLength > 0.0f ? fX / fLength : 0.0f;
+        bump.fAlongY = fLength > 0.0f ? fY / fLength : 0.0f;
+        bump.fRoom   = pThis->m_pcPathfindInformation->m_fCreaturePersonalSpace +
+                       pFriend->m_pcPathfindInformation->m_fCreaturePersonalSpace;
+
+        const auto *pOuter = s_pBump;
+
+        s_pBump = &bump;
+        const BOOL bBumped = s_BumpFriendsHook->CallOriginal<BOOL>(pThis, pFriend, pStart, pEnd);
+        s_pBump = pOuter;
+
+        return bBumped;
+    }, Hooks::Order::Late);
+
+static Hooks::Hook s_BumpSafeLocationHook = Hooks::HookFunction(&CNWSArea::TestSafeLocationPoint,
+    +[](CNWSArea *pThis, Vector vSpot, CPathfindInformation *pInfo, bool bDisregardCurrentTarget) -> BOOL
+    {
+        const BOOL bSafe = s_BumpSafeLocationHook->CallOriginal<BOOL>(pThis, vSpot, pInfo, bDisregardCurrentTarget);
+
+        if (!bSafe || !s_pBump || !pInfo || pInfo != s_pBump->pFriend->m_pcPathfindInformation)
+            return bSafe;
+
+        const float fX = vSpot.x - s_pBump->fStartX;
+        const float fY = vSpot.y - s_pBump->fStartY;
+        const float fAhead = fX * s_pBump->fAlongX + fY * s_pBump->fAlongY;
+        const float fAside = std::fabs(fY * s_pBump->fAlongX - fX * s_pBump->fAlongY);
+
+        if (fAhead > 0.0f && fAside < s_pBump->fRoom)
+            return false;
+
+        const Vector &vFrom = s_pBump->pFriend->m_vPosition;
+        const int32_t nLine = pThis->TestDirectLine(vFrom.x, vFrom.y, vSpot.x, vSpot.y,
+                                                    pInfo->m_fPersonalSpace, pInfo->m_fHeight, false);
+
+        return nLine == 1 || nLine == -3;
+    }, Hooks::Order::Late);
+
+
+
+// ---------------------------------------------------------------------------
 // A swimmer's flinch from a critical hit
 // ---------------------------------------------------------------------------
 //
