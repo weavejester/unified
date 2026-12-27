@@ -42,6 +42,7 @@ Each switch is logged at plugin load. Measured together on the dev module (2026-
 | `DISABLE_COMBAT_SHUFFLE` | int | Creature | 1 = Disable Combat Shuffle |
 | `LOADOUT_DORMANT` | int | Item | 1 = Dormant: none of its properties reach its wearer (see below) |
 | `NO_BUDGE` | int | Creature | No longer read: the budge is off for every creature (see below) |
+| `POSE_POSED` | int | Creature | 1 = Holding a pose: barter with them answers "busy" (see RefreshPlayerListEntry) |
 | `CAST_DECOY` | object | Creature | A hostile spell at this creature goes to the decoy named when it hides from the caster (see "A cast stops when its target hides") |
 | `CAST_DECOY_FROM`, `CAST_DECOY_TARGET` | object | Creature | Set by the plugin on a caster whose cast went to a decoy, for `pw_cast_decoy`: the old target and the decoy |
 | `QUICKENED_USE` | int | Item | 1 = the item's uses go two to a round, as a Quickened spell (see "Quickened item uses"). Read when each use's action starts; the module sets or clears it for every use |
@@ -197,6 +198,8 @@ So while a player is driving something else, the plugin makes these name their o
 
 Barter with the body they left answers "busy". The engine says that itself while the driven creature
 is the character's familiar, which NWNX_Player makes it; without that link it crashed the server.
+Barter with a character holding a `/pose` (the local `POSE_POSED`, from `pw_inc_pose.nss`) answers
+the same way, so that "busy" alone does not show that a player is away.
 
 None of this needs a call. `NWNX_Risenholm_RefreshPlayerListEntry(oCreature)` re-sends the entry of
 the player driving or owning `oCreature` to every client. `pw_inc_invader.nss` calls it straight

@@ -3273,7 +3273,20 @@ static Hooks::Hook s_TellWrittenAsOwnCharacterHook = Hooks::HookFunction(&CNWSMe
 // familiar, as NWNX_Player makes it. If that link has been lost, it goes on to
 // read the character's player without looking whether there is one, and the
 // server crashes (CNWSCreature::StartBarter, 8193.37 disassembly).
-static Hooks::Hook s_BarterWithNobodyHook = Hooks::HookFunction(&CNWSCreature::StartBarter,
+//
+// So does barter with a character holding a pose from the module's /pose, which
+// marks it with a local (pw_inc_pose.nss). That is only so that "busy" does not
+// by itself give a possessing player away: whoever gets it from somebody
+// standing still cannot tell which of the two it is. Both are refused here, at
+// any distance and before the engine looks at anything, so that nothing else
+// differs either. A posed character can still start a barter.
+static bool GetIsPosed(CNWSCreature *pCreature)
+{
+    static CExoString sVarName = "POSE_POSED";
+    return pCreature->m_ScriptVars.GetInt(sVarName);
+}
+
+static Hooks::Hook s_RefuseBarterHook = Hooks::HookFunction(&CNWSCreature::StartBarter,
     +[](CNWSCreature *pThis, ObjectID oidTarget, ObjectID oidItem, BOOL bFromActionQueue) -> int32_t
     {
         constexpr uint8_t BARTER_START      = 1;
@@ -3284,14 +3297,14 @@ static Hooks::Hook s_BarterWithNobodyHook = Hooks::HookFunction(&CNWSCreature::S
         auto *pInitiator = pServer->GetClientObjectByObjectId(pThis->m_idSelf);
 
         if (pInitiator && pTarget && pTarget->m_pStats && pTarget->m_pStats->m_bIsPC &&
-            !pServer->GetClientObjectByObjectId(oidTarget))
+            (!pServer->GetClientObjectByObjectId(oidTarget) || GetIsPosed(pTarget)))
         {
             pServer->GetNWSMessage()->SendServerToPlayerBarterReject(pInitiator->m_nPlayerID, BARTER_START,
                                                                      RECIPIENT_IS_BUSY, oidTarget);
             return false;
         }
 
-        return s_BarterWithNobodyHook->CallOriginal<int32_t>(pThis, oidTarget, oidItem, bFromActionQueue);
+        return s_RefuseBarterHook->CallOriginal<int32_t>(pThis, oidTarget, oidItem, bFromActionQueue);
     }, Hooks::Order::Early);
 
 // Re-send the player-list entry of the player driving (or owning) a creature to
