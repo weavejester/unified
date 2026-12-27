@@ -819,6 +819,23 @@ by itself, checked as each update is computed, and the real facing goes out in t
 | --- | --- |
 | `NWNX_Risenholm_SetFacingForPlayer(oPlayer, oObject, fFacing, fDuration)` | Show `oObject` to `oPlayer` facing `fFacing` (degrees, as `SetFacing`) for `fDuration` seconds. A second call replaces the first; 0 or less shows its real facing again at once. Returns TRUE, and FALSE on a build without it. |
 
+### An object usable, or not, for one player alone
+
+Hooks on `CNWSMessage::ComputeGameObjectUpdateForObject` and
+`CNWSMessage::SendServerToPlayerObjectUpdate_Useable`, plus one export. It replaces
+`NWNX_Player_SetPlaceableUsable`, which sends the client one message and keeps nothing: a player who
+walks far enough from the placeable is told to delete it, and is sent it again on their return with its
+real flag, so a treasure container they had looted lit up and took clicks again. Here the flag
+(`CNWSObject::m_bUseable`) is swapped for the length of that player's update of the object, as for the
+facing above, so the first sight, the diff, the write, and the record all see the player's own value.
+`SetUseableFlag` tells every player in the area the new value directly, so the second hook records what
+an overridden player was told, and their next update puts them right. Kept until cleared, keyed by
+object ids, so it holds through a relog; a restart forgets it.
+
+| Export | |
+| --- | --- |
+| `NWNX_Risenholm_SetUsableForPlayer(oPlayer, oObject, nUsable)` | Make `oObject` usable (TRUE) or not (FALSE) for `oPlayer` alone, whatever its own flag; -1 clears it. An object that is not usable neither highlights nor takes clicks. Returns TRUE, and FALSE on a build without it. |
+
 ### "[Hidden]" under a hidden item's name, for its holder only
 
 Hooks on `CNWSMessage::AddActiveItemPropertiesToMessage` (every item as a panel lists it),

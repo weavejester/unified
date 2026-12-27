@@ -8580,6 +8580,139 @@ NWNX_EXPORT ArgumentStack SetFacingForPlayer(ArgumentStack&& args)
     return (int32_t)1;
 }
 
+// ---- An object usable, or not, for one player alone ----
+//
+// A treasure container in a Scar is looted by each player in turn, and once
+// one has looted it, it must stop lighting up and taking clicks for them while
+// staying usable for the rest (the module's pw_inc_treasure).
+//
+// NWNX_Player_SetPlaceableUsable does that with one message to the client, and
+// nothing remembers it. A player who walks far enough off is told to delete the
+// placeable, and is sent it afresh when they come back, with its real useable
+// flag, so every container they had emptied lit up again (reported 2026-12-27).
+//
+// The flag (CNWSObject::m_bUseable) is one of the values ComputeUpdateRequired
+// compares with the player's CLastUpdateObject, under the same bit as the
+// highlight colour, mouse cursor, and discovery mask, and a new LUO's first
+// update carries it for every placeable, door, item, and creature
+// (CreateNewLastUpdateObject, read from the nwserver disassembly). So, as for
+// the facing above, it is swapped for the length of
+// ComputeGameObjectUpdateForObject: the first sight, the diff, the write, and
+// the record all see the player's own value, however often they come and go.
+//
+// SetUseableFlag also sends every player in the area the new value directly
+// (SendServerToPlayerObjectUpdate_Useable), overridden or not, behind the
+// LUO's back. The second hook records what they were just told, so their next
+// update sees that it differs from their override and puts it right.
+//
+// Kept until cleared, by object id, so it holds through a relog, and a restart
+// forgets it. Object first, then player: the hook runs for every object in
+// every player's update, and nearly all of them have no override, so nearly
+// all of them cost one failed lookup. Ids are never given out twice, so an
+// entry for a destroyed object is only waste; SweepUsableOverrides drops them.
+
+static std::unordered_map<ObjectID, std::unordered_map<ObjectID, bool>> s_UsableOverrides;   // object -> player -> usable
+
+// pPlayer's override for oidObject, or nullptr if they have none.
+static const bool *FindUsableOverride(CNWSPlayer *pPlayer, ObjectID oidObject)
+{
+    if (s_UsableOverrides.empty() || !pPlayer)
+        return nullptr;
+
+    auto it = s_UsableOverrides.find(oidObject);
+    if (it == s_UsableOverrides.end())
+        return nullptr;
+
+    auto jt = it->second.find(pPlayer->m_oidNWSObject);
+    if (jt == it->second.end())
+        jt = it->second.find(pPlayer->m_oidPCObject);
+
+    return jt == it->second.end() ? nullptr : &jt->second;
+}
+
+// Forget the overrides of objects that are gone, each time the table has
+// doubled since the last sweep.
+static void SweepUsableOverrides()
+{
+    static size_t s_nSweepAt = 256;
+
+    if (s_UsableOverrides.size() < s_nSweepAt)
+        return;
+
+    for (auto it = s_UsableOverrides.begin(); it != s_UsableOverrides.end(); )
+        it = Utils::GetGameObject(it->first) ? std::next(it) : s_UsableOverrides.erase(it);
+
+    s_nSweepAt = std::max<size_t>(256, s_UsableOverrides.size() * 2);
+}
+
+static Hooks::Hook s_UsableOverrideComputeHook = Hooks::HookFunction(&CNWSMessage::ComputeGameObjectUpdateForObject,
+    +[](CNWSMessage *pThis, CNWSPlayer *pPlayer, CNWSObject *pPlayerGameObject, CGameObjectArray *pGameObjectArray,
+        ObjectID oidObjectToUpdate) -> void
+    {
+        const bool *pUsable = FindUsableOverride(pPlayer, oidObjectToUpdate);
+        auto *pObject = pUsable ? Utils::AsNWSObject(Utils::GetGameObject(oidObjectToUpdate)) : nullptr;
+
+        const BOOL bOwn = pObject ? pObject->m_bUseable : false;
+        if (pObject)
+            pObject->m_bUseable = *pUsable;
+
+        s_UsableOverrideComputeHook->CallOriginal<void>(pThis, pPlayer, pPlayerGameObject, pGameObjectArray,
+            oidObjectToUpdate);
+
+        if (pObject)
+            pObject->m_bUseable = bOwn;
+    }, Hooks::Order::Late);
+
+static Hooks::Hook s_UsableOverrideBroadcastHook = Hooks::HookFunction(&CNWSMessage::SendServerToPlayerObjectUpdate_Useable,
+    +[](CNWSMessage *pThis, CNWSObject *pObject) -> BOOL
+    {
+        const BOOL bSent = s_UsableOverrideBroadcastHook->CallOriginal<BOOL>(pThis, pObject);
+
+        if (pObject && s_UsableOverrides.count(pObject->m_idSelf))
+        {
+            for (auto *pPlayer : Globals::AppManager()->m_pServerExoApp->GetPlayerList())
+            {
+                if (!FindUsableOverride(pPlayer, pObject->m_idSelf))
+                    continue;
+
+                if (auto *pLUO = pPlayer->GetLastUpdateObject(pObject->m_idSelf))
+                    pLUO->m_bUseable = pObject->m_bUseable;
+            }
+        }
+
+        return bSent;
+    }, Hooks::Order::Late);
+
+// Make oObject usable (nUsable 1) or not (0) for oPlayer alone, whatever its
+// own flag says, until cleared (-1). The client is told in the player's next
+// object update. Returns 1, so the module can tell a build that has this from
+// one that does not.
+NWNX_EXPORT ArgumentStack SetUsableForPlayer(ArgumentStack&& args)
+{
+    const auto oidPlayer = args.extract<ObjectID>();
+    const auto oidObject = args.extract<ObjectID>();
+    const auto nUsable   = args.extract<int32_t>();
+
+    if (oidPlayer == Constants::OBJECT_INVALID || oidObject == Constants::OBJECT_INVALID)
+        return (int32_t)0;
+
+    if (nUsable < 0)
+    {
+        if (auto it = s_UsableOverrides.find(oidObject); it != s_UsableOverrides.end())
+        {
+            it->second.erase(oidPlayer);
+            if (it->second.empty())
+                s_UsableOverrides.erase(it);
+        }
+        return (int32_t)1;
+    }
+
+    SweepUsableOverrides();
+    s_UsableOverrides[oidObject][oidPlayer] = nUsable != 0;
+
+    return (int32_t)1;
+}
+
 // ---- "[Hidden]" under a hidden item's name, for its holder only ----
 //
 // The holder needs to see which of their items /hideitem has marked, and a

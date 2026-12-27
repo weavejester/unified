@@ -454,6 +454,17 @@ int NWNX_Risenholm_HideVisualEffectFromPlayer(object oPlayer, object oObject, in
 /// @return TRUE, or FALSE on a plugin build without it.
 int NWNX_Risenholm_SetFacingForPlayer(object oPlayer, object oObject, float fFacing, float fDuration);
 
+/// @brief Make oObject usable, or not, for oPlayer alone, until cleared.
+/// @note Replaces NWNX_Player_SetPlaceableUsable, which only sends the client one message: a player who
+/// walked out of sight of the placeable and came back was sent its real flag again. This holds however
+/// often they come and go, and through a relog, but not a server restart. An object that is not usable
+/// neither highlights nor takes clicks. The client is told in the player's next object update.
+/// @param oPlayer The player.
+/// @param oObject The object, usually a placeable.
+/// @param nUsable TRUE or FALSE, or -1 to go back to the object's own flag.
+/// @return TRUE, or FALSE on a plugin build without it.
+int NWNX_Risenholm_SetUsableForPlayer(object oPlayer, object oObject, int nUsable);
+
 /// @brief Set the damage bonus limit for the running module, past the 255 SetDamageBonusLimit allows.
 /// @note The engine clamps the PHYSICAL damage bonus from effects to this limit, summed across
 /// every effect (CNWSCreatureStats::GetDamageRoll); elemental types are never clamped. The script
@@ -1064,6 +1075,15 @@ int NWNX_Risenholm_SetFacingForPlayer(object oPlayer, object oObject, float fFac
     NWNXPushObject(oObject);
     NWNXPushObject(oPlayer);
     NWNXCall(NWNX_Risenholm, "SetFacingForPlayer");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_SetUsableForPlayer(object oPlayer, object oObject, int nUsable)
+{
+    NWNXPushInt(nUsable);
+    NWNXPushObject(oObject);
+    NWNXPushObject(oPlayer);
+    NWNXCall(NWNX_Risenholm, "SetUsableForPlayer");
     return NWNXPopInt();
 }
 
