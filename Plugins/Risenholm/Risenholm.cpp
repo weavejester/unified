@@ -2188,8 +2188,9 @@ static Hooks::Hook s_InitializeNumberOfAttacksHook = Hooks::HookFunction(&CNWSCo
 // permanent properties were never applied (pw_inc_loadout decides dormancy
 // before an item goes on, never for one already worn).
 //
-// Every other bonus type goes to the original untouched. NWNX_Feat and
-// NWNX_Race hook this function Early and call through, so they still run.
+// Saving throws have the same replacement of their own, below. Every other
+// bonus type goes to the original untouched. NWNX_Feat and NWNX_Race hook this
+// function Early and call through, so they still run.
 //
 // Switch: NWNX_RISENHOLM_STACK_ITEM_ABILITIES (bool, default false).
 
@@ -2207,10 +2208,162 @@ static bool GetStackItemAbilities()
 
 static const bool s_bStackItemAbilitiesLogged = (GetStackItemAbilities(), true);
 
+
+// ---------------------------------------------------------------------------
+// Saving throw bonuses from one item stack
+// ---------------------------------------------------------------------------
+//
+// The per-item rule above holds for saves too: of all an item's save effects
+// that apply to a roll, stock counts only the largest. A helm with +3 Will and
+// +4 against mind-affecting therefore gave +3 on the sheet and +4 against a
+// mind effect, the +3 lost, where the same two on separate items gave +7
+// (Gerhardt's helm, 2026-12-28).
+//
+// This replaces the SavingThrow branch with the stock rules as read from the
+// 8193.37 disassembly (0x460150 onwards) minus the per-item one:
+//
+//  - an effect counts if it is for this save or for all of them, for this kind
+//    of danger or for any, and for the race and alignment of what is being
+//    saved against. An area of effect stands for the creature that made it;
+//    with no creature at all, only effects for any race and alignment count;
+//  - an effect with a spell id counts only as the largest of that spell's, or
+//    of its item's if an item made it, bonuses and penalties apart. An item's
+//    properties carry no spell id, so all of them now count in full;
+//  - bonuses and penalties are totalled separately, each capped by
+//    GetSavingThrowBonusLimit, and the penalty is taken from the bonus;
+//  - Sacred Defense adds half the Divine Champion levels, past the cap.
+//
+// SavingThrowRoll asks up to three times for one roll (the danger, then
+// spells, less the general total), and they all come through here, so they
+// agree on what the general total is.
+//
+// Switch: NWNX_RISENHOLM_STACK_ITEM_SAVES (bool, default true).
+
+static bool GetStackItemSaves()
+{
+    static const bool s_bOn = []() -> bool
+    {
+        bool b = Config::Get<bool>("STACK_ITEM_SAVES", true);
+        LOG_INFO("Saving throw bonuses from one item stack: %s", b ? "on" : "off");
+        return b;
+    }();
+
+    return s_bOn;
+}
+
+static const bool s_bStackItemSavesLogged = (GetStackItemSaves(), true);
+
+static int32_t GetStackedSaveBonus(CNWSCreature *pCreature, CNWSObject *pVersus, uint8_t nSave, uint8_t nSaveVersus)
+{
+    auto *pServerExoApp = Globals::AppManager()->m_pServerExoApp;
+    CNWSCreature *pVersusCreature = nullptr;
+
+    if (pVersus)
+    {
+        pVersusCreature = pVersus->AsNWSCreature();
+
+        if (!pVersusCreature)
+        {
+            if (auto *pAreaOfEffect = pVersus->AsNWSAreaOfEffectObject())
+                pVersusCreature = pServerExoApp->GetCreatureByGameObjectID(pAreaOfEffect->m_oidCreator);
+        }
+    }
+
+    int32_t nVersusRace = -1;
+    int32_t nVersusLawChaos = -1;
+    int32_t nVersusGoodEvil = -1;
+
+    if (pVersusCreature && pVersusCreature->m_pStats)
+    {
+        nVersusRace = pVersusCreature->m_pStats->m_nRace;
+        nVersusLawChaos = pVersusCreature->m_pStats->GetSimpleAlignmentLawChaos();
+        nVersusGoodEvil = pVersusCreature->m_pStats->GetSimpleAlignmentGoodEvil();
+    }
+
+    constexpr int32_t MaxSources = 50;
+
+    // A spell's id, or the id of the item that made the effect.
+    struct SourceEntry
+    {
+        bool bItem;
+        uint32_t nId;
+        int32_t nAmount;
+    };
+
+    // [0] bonuses, [1] penalties.
+    SourceEntry sources[2][MaxSources];
+    int32_t nSources[2] = {0, 0};
+    int32_t nTotal[2] = {0, 0};
+
+    // Sorted by type, as for abilities.
+    auto &effects = pCreature->m_appliedEffects;
+
+    for (int32_t i = pCreature->m_pStats->m_nSavingThrowBonusPtr; i < effects.num; i++)
+    {
+        auto *pEffect = effects.element[i];
+
+        if (pEffect->m_nType < Constants::EffectTrueType::SavingThrowIncrease ||
+            pEffect->m_nType > Constants::EffectTrueType::SavingThrowDecrease)
+            break;
+
+        const int32_t nEffectSave = pEffect->GetInteger(1);
+        const int32_t nEffectVersus = pEffect->GetInteger(2);
+        const int32_t nEffectRace = pEffect->GetInteger(3);
+        const int32_t nEffectLawChaos = pEffect->GetInteger(4);
+        const int32_t nEffectGoodEvil = pEffect->GetInteger(5);
+
+        if ((nEffectSave != 0 && nEffectSave != nSave) ||
+            (nEffectVersus != 0 && nEffectVersus != nSaveVersus) ||
+            (nEffectRace != Constants::RacialType::Invalid && nEffectRace != nVersusRace) ||
+            (nEffectLawChaos != 0 && nEffectLawChaos != nVersusLawChaos) ||
+            (nEffectGoodEvil != 0 && nEffectGoodEvil != nVersusGoodEvil))
+            continue;
+
+        const int nSide = pEffect->m_nType == Constants::EffectTrueType::SavingThrowDecrease ? 1 : 0;
+        const int32_t nAmount = pEffect->GetInteger(0);
+
+        if (pEffect->m_nSpellId == ~0u)
+        {
+            nTotal[nSide] += nAmount;
+            continue;
+        }
+
+        const bool bItem = pServerExoApp->GetItemByGameObjectID(pEffect->m_oidCreator) != nullptr;
+        const uint32_t nId = bItem ? pEffect->m_oidCreator : pEffect->m_nSpellId;
+        int32_t j = 0;
+
+        while (j < nSources[nSide] && (sources[nSide][j].bItem != bItem || sources[nSide][j].nId != nId))
+            j++;
+
+        if (j < nSources[nSide])
+            sources[nSide][j].nAmount = std::max(sources[nSide][j].nAmount, nAmount);
+        else if (j < MaxSources)
+            sources[nSide][nSources[nSide]++] = {bItem, nId, nAmount};
+    }
+
+    for (int nSide = 0; nSide < 2; nSide++)
+    {
+        for (int32_t j = 0; j < nSources[nSide]; j++)
+            nTotal[nSide] += sources[nSide][j].nAmount;
+    }
+
+    const int32_t nLimit = pServerExoApp->GetSavingThrowBonusLimit();
+    int32_t nBonus = std::min(nTotal[0], nLimit);
+    const int32_t nPenalty = std::min(nTotal[1], nLimit);
+
+    if (pCreature->m_pStats->HasFeat(Constants::Feat::SacredDefense1))
+        nBonus += pCreature->m_pStats->GetNumLevelsOfClass(Constants::ClassType::DivineChampion) / 2;
+
+    return nBonus - nPenalty;
+}
+
 static Hooks::Hook s_GetTotalEffectBonusHook = Hooks::HookFunction(&CNWSCreature::GetTotalEffectBonus,
     +[](CNWSCreature *thisPtr, uint8_t nEffectBonusType, CNWSObject *pObject, BOOL bElementalDamage, BOOL bForceMax,
             uint8_t nSaveType, uint8_t nSpecificType, uint8_t nSkill, uint8_t nAbilityScore, BOOL bOffHand) -> int32_t
     {
+        if (nEffectBonusType == Constants::EffectBonusType::SavingThrow && GetStackItemSaves() && thisPtr->m_pStats)
+            return GetStackedSaveBonus(thisPtr, pObject, nSaveType, nSpecificType);
+
         if (nEffectBonusType != Constants::EffectBonusType::Ability || !GetStackItemAbilities() || !thisPtr->m_pStats)
         {
             return s_GetTotalEffectBonusHook->CallOriginal<int32_t>(thisPtr, nEffectBonusType, pObject, bElementalDamage,
