@@ -54,7 +54,7 @@ Hooks on `CNWSItemPropertyHandler::OnItemPropertyApplied` and `OnItemPropertyRem
 `Order::Early` so they sit outside NWNX_Events' hooks on the same functions. While an item carries
 the `LOADOUT_DORMANT` local, both do nothing for its permanent properties: those never reach the
 wearer, whether on equip, at login, or when one is added to it while worn, and skipping the removal
-in step keeps Bonus Spell Slot and Unlimited Ammunition balanced. Temporary properties (an oil,
+in step keeps Bonus Spell Slot balanced. Temporary properties (an oil,
 Magic Vestment, anything cast on the item) apply as normal. Because the Events hooks are skipped too,
 `NWNX_ON_ITEMPROPERTY_EFFECT_*` does not fire for a dormant item's permanent properties.
 `AddItemCastSpellActions` and `UseItemInstant` refuse a worn dormant item's Cast Spell properties.
@@ -87,17 +87,35 @@ weight crept up (8193.37, 2026-09-29). The engine calls `UpdateEncumbranceState`
 equip, unequip, pack change, and weight-property change, and it is the only writer of the total
 the client is sent, so rebuilding there keeps the figure right and heals a leak already carried.
 
-### Thrown weapons
+### No ammunition
 
-Darts, shuriken, and throwing axes are never used up, and they fire every attack of the round.
-The plugin replaces `CNWSCreature::ResolveAmmunition`, which only ever consumes arrows, bolts, and
-bullets, and hooks `CNWSCreature::GetAmmunitionAvailable` to answer with the attacks asked for
-whenever the main hand holds one of the three thrown base items. Without the second hook the engine
-answers with the equipped stack size, and a weapon that does not stack fires one attack per attack
-action, three a round. The Unlimited Ammunition property would do the same, but the engine refuses
-it on a thrown weapon (`itemprops.2da` row 61 has `****` in the `2_Thrown` column, and
-`CNWSEffectListHandler::OnApplyItemProperty` drops what that table forbids), so no property is
-involved. Launchers keep the engine's own answer.
+Bows, crossbows, and slings need no arrows, bolts, or bullets, and thrown weapons are never used up.
+Each fires every attack of the round with nothing in the ammunition slot. No property is involved.
+
+The engine's own way, the Unlimited Ammunition property, makes a new stack of ammunition every time
+the launcher is equipped, the login included, so anything a script had put on the last stack was lost
+with it. Until 2026-12-31 the module gave every launcher that property. `CNWSItemPropertyHandler`'s
+`ApplyUnlimitedAmmo` and `RemoveUnlimitedAmmo` do nothing now, so an old launcher that still has it is
+harmless, and the module takes it off as it finds it (`pw_mod_equ`).
+
+Every function in the engine that reads the ammunition slots was gone through (8193.37). Those that
+need something there are hooked:
+
+- `CNWSCreature::GetAmmunitionAvailable` answers with the attacks asked for, for a launcher or one of the
+  three thrown base items. The engine answers with the stack's size, 0 for an empty slot and 1 for a
+  thrown weapon, which does not stack: one attack per attack action, three a round.
+- `CNWSCreature::ResolveAmmunition` does nothing, so an NPC's arrows are not used up either.
+- `CNWSCreature::ResolveSafeProjectile` sends no projectile at all with no ammunition. It is given the
+  launcher itself to look at instead. It only reads damage properties, to choose the projectile.
+- `CNWSCreature::EquipMostDamagingAmmunition` answers yes for a launcher, or
+  `ActionEquipMostDamagingRanged` and the AI would never draw one.
+
+Real ammunition in the slot still counts: an NPC with fire arrows shoots fire arrows, and deals their
+damage. A Weapon Rune's element is not on any item, so the module sets it with
+`NWNX_Creature_OverrideRangedProjectileVFX` (`SetRuneDamageType` in `pw_inc_elemental`).
+
+**The module and the plugin must be deployed together.** A module that has stopped giving launchers the
+property, on a server without these hooks, has bows that cannot fire.
 
 ### Item uses
 

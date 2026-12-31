@@ -1823,80 +1823,141 @@ static Hooks::Hook s_DoCombatStepHook = Hooks::HookFunction(&CNWSCreature::DoCom
     }, Hooks::Order::Latest);
 
 
-static Hooks::Hook s_ResolveAmmunitionHook = Hooks::HookFunction(&CNWSCreature::ResolveAmmunition,
-    +[](CNWSCreature *pCreature, uint32_t nTimeIndex) -> void
+// RISENHOLM MODIFICATION: bows, crossbows, and slings use no ammunition.
+//
+// The module used to get there with the Unlimited Ammunition property, which
+// does not do without ammunition: it makes some. ApplyUnlimitedAmmo puts a new
+// stack in the slot at every equip, the load included, and RemoveUnlimitedAmmo
+// destroys whatever is in the slot as the launcher comes off. So anything put
+// on the stack was lost at the next equip or relog (weapon oils, 2026-12-31),
+// each equip and unequip ran the module's scripts a second time for the stack,
+// and a shot flew as the plain stack's projectile whatever the Weapon Rune did.
+//
+// Now a launcher needs nothing in its slot. The functions below are every place
+// the server asks for ammunition before or as a shot is fired (8193.37, read
+// from the disassembly 2026-12-31). ResolveOnHitEffect, ResolveItemCastSpell,
+// and GetTotalEffectBonus read its properties too, and skip an empty slot. The
+// damage type and die are the launcher's own, never the ammunition's.
+//
+// A creature with ammunition in the slot, as many NPCs have from their
+// blueprints, still shoots that: its damage and its projectile are as before,
+// and it never runs out. The module refuses a player's (pw_mod_validequ).
+
+static bool IsLauncher(const CNWSItem *pItem)
+{
+    return pItem &&
+           (pItem->m_nBaseItem == Constants::BaseItem::Longbow ||
+            pItem->m_nBaseItem == Constants::BaseItem::Shortbow ||
+            pItem->m_nBaseItem == Constants::BaseItem::HeavyCrossbow ||
+            pItem->m_nBaseItem == Constants::BaseItem::LightCrossbow ||
+            pItem->m_nBaseItem == Constants::BaseItem::Sling);
+}
+
+static bool IsThrownWeapon(const CNWSItem *pItem)
+{
+    return pItem &&
+           (pItem->m_nBaseItem == Constants::BaseItem::Dart ||
+            pItem->m_nBaseItem == Constants::BaseItem::Shuriken ||
+            pItem->m_nBaseItem == Constants::BaseItem::ThrowingAxe);
+}
+
+// Where a launcher's ammunition goes in CNWSInventory::m_pEquipSlot, which is
+// indexed by the slot's bit: Arrows 0x800, Bullets 0x1000, Bolts 0x2000.
+static int32_t GetAmmunitionSlotIndex(const CNWSItem *pLauncher)
+{
+    switch (pLauncher->m_nBaseItem)
     {
-        if (auto *pItem = pCreature->m_pInventory->GetItemInSlot(Constants::EquipmentSlot::RightHand))
-        {
-            if (pItem->m_nBaseItem == Constants::BaseItem::Longbow ||
-                pItem->m_nBaseItem == Constants::BaseItem::Shortbow ||
-                pItem->m_nBaseItem == Constants::BaseItem::HeavyCrossbow ||
-                pItem->m_nBaseItem == Constants::BaseItem::LightCrossbow ||
-                pItem->m_nBaseItem == Constants::BaseItem::Sling)
-            {
-                if (!pItem->GetPropertyByTypeExists(Constants::ItemProperty::UnlimitedAmmunition))
-                {
-                    auto GetAmmoItem = [&]() -> CNWSItem*
-                    {
-                        switch (pItem->m_nBaseItem)
-                        {
-                            case Constants::BaseItem::Longbow:
-                            case Constants::BaseItem::Shortbow:
-                                return pCreature->m_pInventory->GetItemInSlot(Constants::EquipmentSlot::Arrows);
+        case Constants::BaseItem::Longbow:
+        case Constants::BaseItem::Shortbow:
+            return __builtin_ctz(Constants::EquipmentSlot::Arrows);
 
-                            case Constants::BaseItem::HeavyCrossbow:
-                            case Constants::BaseItem::LightCrossbow:
-                                return pCreature->m_pInventory->GetItemInSlot(Constants::EquipmentSlot::Bolts);
+        case Constants::BaseItem::HeavyCrossbow:
+        case Constants::BaseItem::LightCrossbow:
+            return __builtin_ctz(Constants::EquipmentSlot::Bolts);
 
-                            case Constants::BaseItem::Sling:
-                                return pCreature->m_pInventory->GetItemInSlot(Constants::EquipmentSlot::Bullets);
+        default:
+            return __builtin_ctz(Constants::EquipmentSlot::Bullets);
+    }
+}
 
-                            default:
-                                return nullptr;
-                        }
-                    };
-
-                    if (auto *pAmmoItem = GetAmmoItem())
-                    {
-                        CServerAIMaster *pServerAIMaster = Globals::AppManager()->m_pServerExoApp->GetServerAIMaster();
-                        pServerAIMaster->AddEventDeltaTime(0, nTimeIndex, pCreature->m_idSelf,
-                                                           pAmmoItem->m_idSelf,Constants::AIMasterEvent::DecrementStackSize);
-                    }
-                }
-            }
-        }
-    }, Hooks::Order::Final);
+// Using up a shot's ammunition: nothing is ever used up, thrown weapons included.
+static Hooks::Hook s_ResolveAmmunitionHook = Hooks::HookFunction(&CNWSCreature::ResolveAmmunition,
+    +[](CNWSCreature*, uint32_t) -> void {}, Hooks::Order::Final);
 
 
-// Thrown weapons get every attack of the round. ResolveRangedAttack asks
-// GetAmmunitionAvailable how many of an attack action's attacks it may fire,
-// and for a dart, shuriken, or throwing axe the engine answers with the
-// equipped stack size. The module's throwing weapons do not stack
-// (baseitems.2da Stacking 1), so each of the round's three attack actions
-// fired one attack and every thrower had 3 APR. The Unlimited Ammunition
-// property is the first thing the engine checks and would lift that, but it
-// cannot be put on a thrown weapon: CNWSEffectListHandler::OnApplyItemProperty
-// drops any property itemprops.2da forbids for the base item, and row 61's
-// 2_Thrown cell is ****, so AddItemProperty of it silently did nothing, on
-// equip and on a blueprint alike (8193.37, read from the disassembly
-// 2026-09-29). Answering here needs no property and no 2da edit. Launchers get
-// the engine's answer, and thrown weapons are never consumed either way: the
-// ResolveAmmunition hook above only ever decrements arrows, bolts, and bullets.
+// ResolveRangedAttack asks how many of an attack action's attacks may be fired:
+// all of them. For a launcher the engine counts the stack, and with none in the
+// slot looks in the pack for one to equip. For a dart, shuriken, or throwing axe
+// it answers with the equipped stack size, and the module's throwing weapons do
+// not stack (baseitems.2da Stacking 1), so each of the round's three attack
+// actions fired one attack and every thrower had 3 APR.
 static Hooks::Hook s_GetAmmunitionAvailableHook = Hooks::HookFunction(&CNWSCreature::GetAmmunitionAvailable,
     +[](CNWSCreature *pCreature, int32_t nNumAttacks) -> int32_t
     {
-        if (auto *pItem = pCreature->m_pInventory->GetItemInSlot(Constants::EquipmentSlot::RightHand))
-        {
-            if (pItem->m_nBaseItem == Constants::BaseItem::Dart ||
-                pItem->m_nBaseItem == Constants::BaseItem::Shuriken ||
-                pItem->m_nBaseItem == Constants::BaseItem::ThrowingAxe)
-            {
-                return nNumAttacks;
-            }
-        }
+        auto *pItem = pCreature->m_pInventory->GetItemInSlot(Constants::EquipmentSlot::RightHand);
+
+        if (IsLauncher(pItem) || IsThrownWeapon(pItem))
+            return nNumAttacks;
 
         return s_GetAmmunitionAvailableHook->CallOriginal<int32_t>(pCreature, nNumAttacks);
     }, Hooks::Order::Early);
+
+
+// Queues the projectile, by the id of the item that flies. With no ammunition
+// it queues OBJECT_INVALID, logging a warning for every shot, and the event then
+// sends no projectile at all. So the launcher stands in for its ammunition while
+// the engine looks, as a thrown weapon is its own: the slot is put back before
+// anything else can see it, and the event only reads the item's damage
+// properties, to pick the projectile. A Weapon Rune's element is not among them:
+// the module gives that to NWNX_Creature_OverrideRangedProjectileVFX.
+static Hooks::Hook s_ResolveSafeProjectileHook = Hooks::HookFunction(&CNWSCreature::ResolveSafeProjectile,
+    +[](CNWSCreature *pCreature, uint32_t nTimeIndex, int32_t nAttackIndex) -> void
+    {
+        auto *pInventory = pCreature->m_pInventory;
+        auto *pItem = pInventory->GetItemInSlot(Constants::EquipmentSlot::RightHand);
+
+        if (!IsLauncher(pItem))
+        {
+            s_ResolveSafeProjectileHook->CallOriginal<void>(pCreature, nTimeIndex, nAttackIndex);
+            return;
+        }
+
+        ObjectID &oidSlot = pInventory->m_pEquipSlot[GetAmmunitionSlotIndex(pItem)];
+        const ObjectID oidAmmunition = oidSlot;
+
+        if (!Utils::AsNWSItem(Utils::GetGameObject(oidAmmunition)))
+            oidSlot = pItem->m_idSelf;
+
+        s_ResolveSafeProjectileHook->CallOriginal<void>(pCreature, nTimeIndex, nAttackIndex);
+
+        oidSlot = oidAmmunition;
+    }, Hooks::Order::Early);
+
+
+// EquipMostDamagingRangedWeapon (ActionEquipMostDamagingRanged, and the AI's own
+// choice) only equips a launcher it has found ammunition for.
+static Hooks::Hook s_EquipMostDamagingAmmunitionHook = Hooks::HookFunction(&CNWSCreature::EquipMostDamagingAmmunition,
+    +[](CNWSCreature *pCreature, ObjectID oidVersus, CNWSItem *pWeapon) -> int32_t
+    {
+        const int32_t bFound = s_EquipMostDamagingAmmunitionHook->CallOriginal<int32_t>(pCreature, oidVersus, pWeapon);
+        return bFound || IsLauncher(pWeapon);
+    }, Hooks::Order::Early);
+
+
+// The property itself does nothing any more. Launchers made before this still
+// carry it, until the module takes it off them (pw_mod_equ).
+static Hooks::Hook s_ApplyUnlimitedAmmoHook = Hooks::HookFunction(&CNWSItemPropertyHandler::ApplyUnlimitedAmmo,
+    +[](CNWSItemPropertyHandler*, CNWSItem*, CNWItemProperty*, CNWSCreature*, uint32_t, BOOL) -> int32_t
+    {
+        return 0;
+    }, Hooks::Order::Final);
+
+static Hooks::Hook s_RemoveUnlimitedAmmoHook = Hooks::HookFunction(&CNWSItemPropertyHandler::RemoveUnlimitedAmmo,
+    +[](CNWSItemPropertyHandler*, CNWSItem*, CNWItemProperty*, CNWSCreature*, uint32_t) -> int32_t
+    {
+        return 0;
+    }, Hooks::Order::Final);
+
 
 
 // RISENHOLM MODIFICATION: the module decides on a Cleave when the blow lands.
