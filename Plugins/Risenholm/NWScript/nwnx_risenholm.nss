@@ -443,6 +443,18 @@ int NWNX_Risenholm_GetIsPlayingAnimationForPlayer(object oPlayer, object oCreatu
 /// @return TRUE, or FALSE on a plugin build without it.
 int NWNX_Risenholm_HideVisualEffectFromPlayer(object oPlayer, object oObject, int nVisualEffect, float fDuration);
 
+/// @brief Draw some duration visual effects on oObject with other rows, for every player.
+/// @note Each visualeffects.2da row from nFirst to nLast on it is sent as the row nShift further
+/// on. The effects keep their own rows, so scripts and the engine find and remove them as ever, and
+/// one applied later is shifted too. Held by object id until changed, through a relog and not a
+/// restart. One range an object: a second call replaces the first.
+/// @param oObject The object.
+/// @param nFirst The first row to shift.
+/// @param nLast The last.
+/// @param nShift How much to add to each; 0 draws them with their own rows again.
+/// @return TRUE, or FALSE on a plugin build without it.
+int NWNX_Risenholm_ShiftVisualEffects(object oObject, int nFirst, int nLast, int nShift);
+
 /// @brief Show oObject to oPlayer alone facing another way, for a while.
 /// @note Everyone else sees it facing as it really does, and so does oPlayer again, in their next
 /// object update, once the override runs out. The client turns to a new facing as it does for
@@ -1065,6 +1077,16 @@ int NWNX_Risenholm_HideVisualEffectFromPlayer(object oPlayer, object oObject, in
     NWNXPushObject(oObject);
     NWNXPushObject(oPlayer);
     NWNXCall(NWNX_Risenholm, "HideVisualEffectFromPlayer");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_ShiftVisualEffects(object oObject, int nFirst, int nLast, int nShift)
+{
+    NWNXPushInt(nShift);
+    NWNXPushInt(nLast);
+    NWNXPushInt(nFirst);
+    NWNXPushObject(oObject);
+    NWNXCall(NWNX_Risenholm, "ShiftVisualEffects");
     return NWNXPopInt();
 }
 

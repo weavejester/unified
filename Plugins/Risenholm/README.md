@@ -806,6 +806,20 @@ object ids, so it holds through a relog on either side; a restart forgets it.
 | --- | --- |
 | `NWNX_Risenholm_HideVisualEffectFromPlayer(oPlayer, oObject, nVisualEffect, fDuration)` | Hide `visualeffects.2da` row `nVisualEffect` on `oObject` from `oPlayer` for `fDuration` seconds. A second call for the row replaces the first; 0 or less shows it again at once. Returns TRUE, and FALSE on a build without it, so the module can tell. |
 
+### Visual effects drawn with other rows
+
+In the same hook. The client hangs a light (progfx type 4) on a creature's root and gives it no
+transform, so on a left-handed character's mirrored body it shone up from under the floor. The module
+has copies of the light rows for such a body; this sends those in place of the stock ones, for every
+player, by changing the rows on the object for the length of each update and then putting them back.
+The effects keep their own rows, so the engine and scripts find and remove them as ever, and turning
+it on or off sends the delete and the add by itself. Keyed by object id: it holds through a relog,
+and a restart forgets it.
+
+| Export | |
+| --- | --- |
+| `NWNX_Risenholm_ShiftVisualEffects(oObject, nFirst, nLast, nShift)` | Draw `visualeffects.2da` rows `nFirst` to `nLast` on `oObject` as the rows `nShift` further on. One range an object; an `nShift` of 0 stops it. Returns TRUE, and FALSE on a build without it. |
+
 ### A creature facing another way for one player alone
 
 A hook on `CNWSMessage::ComputeGameObjectUpdateForObject`, plus one export. A pickpocket must not turn

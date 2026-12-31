@@ -8422,6 +8422,114 @@ NWNX_EXPORT ArgumentStack GetIsPlayingAnimationForPlayer(ArgumentStack&& args)
     return (int32_t)(jt != it->second.end() && std::chrono::steady_clock::now() < jt->second.tUntil);
 }
 
+// ---- Visual effects drawn with other rows ----
+//
+// A left-handed character is drawn on a body whose root is turned half round,
+// and the client hangs a light (progfx.2da's type 4) on the root and gives it
+// no transform, so theirs shone up from under the floor. The module has copies
+// of the light rows made for such a body (its gen_left_lights.py), and this
+// sends those in place of the stock ones, whatever put the light there: a
+// spell, or the engine for an item's Light property.
+//
+// Done as the hide below is, and inside it: the rows are changed on the object
+// for the length of one player's update of it and then put back. The diff, the
+// write, and the copy into the player's CLastUpdateObject all see the shifted
+// row, so they agree, and turning a shift on or off sends a delete of the one
+// and an add of the other by itself. In between, the object's list has the
+// effects' own rows, which is what RemoveLoopingVisualEffect looks for.
+//
+// Keyed by object id. An entry whose object is gone is dropped the next time
+// one is set: a logged-out player's may go so, and the module sets it again at
+// every login.
+
+struct ShiftedRows
+{
+    uint16_t nFirst;
+    uint16_t nLast;
+    int32_t  nShift;
+};
+
+static std::unordered_map<ObjectID, ShiftedRows> s_ShiftedVisualEffects;
+
+// oidObject's rows shifted for as long as this lives.
+class ShiftedForUpdate
+{
+public:
+    explicit ShiftedForUpdate(ObjectID oidObject)
+    {
+        if (s_ShiftedVisualEffects.empty())
+            return;
+        auto it = s_ShiftedVisualEffects.find(oidObject);
+        if (it == s_ShiftedVisualEffects.end())
+            return;
+        m_pObject = Utils::AsNWSObject(Utils::GetGameObject(oidObject));
+        if (!m_pObject)
+            return;
+
+        const auto &rows = it->second;
+        m_nShift = rows.nShift;
+        auto &list = m_pObject->m_lstLoopingVisualEffects;
+        for (int32_t i = 0; i < list.num; i++)
+        {
+            auto &nId = list.element[i].m_nId;
+            if (nId >= rows.nFirst && nId <= rows.nLast)
+            {
+                m_shifted.emplace_back(i, nId);
+                nId = (uint16_t)(nId + m_nShift);
+            }
+        }
+    }
+
+    ~ShiftedForUpdate()
+    {
+        for (const auto &[i, nId] : m_shifted)
+        {
+            auto &list = m_pObject->m_lstLoopingVisualEffects;
+            if (i < list.num && list.element[i].m_nId == (uint16_t)(nId + m_nShift))
+                list.element[i].m_nId = nId;
+            else
+                LOG_WARNING("Looping visual effects of %x changed during an update; row %d not put back", m_pObject->m_idSelf, nId);
+        }
+    }
+
+    ShiftedForUpdate(const ShiftedForUpdate&) = delete;
+    ShiftedForUpdate& operator=(const ShiftedForUpdate&) = delete;
+
+private:
+    CNWSObject *m_pObject = nullptr;
+    int32_t m_nShift = 0;
+    std::vector<std::pair<int32_t, uint16_t>> m_shifted;
+};
+
+// Draw visualeffects rows nFirst to nLast on oObject as the rows nShift further
+// on, for every player; an nShift of 0 stops it. One range an object. Returns
+// 1, so the module can tell a build that has this from one that does not.
+NWNX_EXPORT ArgumentStack ShiftVisualEffects(ArgumentStack&& args)
+{
+    const auto oidObject = args.extract<ObjectID>();
+    const auto nFirst    = args.extract<int32_t>();
+    const auto nLast     = args.extract<int32_t>();
+    const auto nShift    = args.extract<int32_t>();
+
+    if (oidObject == Constants::OBJECT_INVALID)
+        return (int32_t)0;
+
+    if (nShift == 0)
+    {
+        s_ShiftedVisualEffects.erase(oidObject);
+        return (int32_t)1;
+    }
+
+    if (nFirst < 0 || nLast < nFirst || nLast > 65535 || nFirst + nShift < 0 || nLast + nShift > 65535)
+        return (int32_t)0;
+
+    for (auto it = s_ShiftedVisualEffects.begin(); it != s_ShiftedVisualEffects.end(); )
+        it = Utils::GetGameObject(it->first) ? std::next(it) : s_ShiftedVisualEffects.erase(it);
+
+    s_ShiftedVisualEffects[oidObject] = { (uint16_t)nFirst, (uint16_t)nLast, nShift };
+    return (int32_t)1;
+}
+
 // ---- A visual effect hidden from one player ----
 //
 // A pickpocket who has just robbed someone must not see that victim's worn
@@ -8504,6 +8612,7 @@ static Hooks::Hook s_HiddenVisualEffectComputeHook = Hooks::HookFunction(&CNWSMe
     {
         auto CallOriginal = [&]()
         {
+            ShiftedForUpdate shifted(oidObjectToUpdate);
             s_HiddenVisualEffectComputeHook->CallOriginal<void>(pThis, pPlayer, pPlayerGameObject, pGameObjectArray,
                 oidObjectToUpdate);
         };
