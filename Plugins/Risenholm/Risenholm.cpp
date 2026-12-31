@@ -1909,7 +1909,7 @@ static Hooks::Hook s_GetAmmunitionAvailableHook = Hooks::HookFunction(&CNWSCreat
 // the engine looks, as a thrown weapon is its own: the slot is put back before
 // anything else can see it, and the event only reads the item's damage
 // properties, to pick the projectile. A Weapon Rune's element is not among them:
-// the module gives that to NWNX_Creature_OverrideRangedProjectileVFX.
+// the module gives that in PROJECTILE_TYPE, below.
 static Hooks::Hook s_ResolveSafeProjectileHook = Hooks::HookFunction(&CNWSCreature::ResolveSafeProjectile,
     +[](CNWSCreature *pCreature, uint32_t nTimeIndex, int32_t nAttackIndex) -> void
     {
@@ -1932,6 +1932,33 @@ static Hooks::Hook s_ResolveSafeProjectileHook = Hooks::HookFunction(&CNWSCreatu
 
         oidSlot = oidAmmunition;
     }, Hooks::Order::Early);
+
+
+// The projectile a creature's shots and throws are drawn as, whatever it fires: its
+// PROJECTILE_TYPE local, a DamageRangedProjectile of ammunitiontypes.2da, 0 or unset
+// for the item's own. 1 to 5 are the base game's elements and 8 on are the module's.
+// 6 and 7 are a spell's, which come through here too and are left alone.
+// NWNX_Creature_OverrideRangedProjectileVFX does the same, but takes nothing over 6.
+static Hooks::Hook s_BroadcastSafeProjectileHook = Hooks::HookFunction(&CNWSObject::BroadcastSafeProjectile,
+    +[](CNWSObject *pThis, ObjectID oidOriginator, ObjectID oidTarget, Vector vOriginator, Vector vTarget, uint32_t nDelta,
+        uint8_t nProjectileType, uint32_t nSpellID, uint8_t nAttackResult, uint8_t nProjectilePathType) -> void
+    {
+        if (nProjectileType != 6 && nProjectileType != 7)
+        {
+            static CExoString sVarName = "PROJECTILE_TYPE";
+
+            if (auto *pCreature = Utils::AsNWSCreature(Utils::GetGameObject(oidOriginator)))
+            {
+                const int32_t nType = pCreature->m_ScriptVars.GetInt(sVarName);
+
+                if (nType > 0 && nType <= 255 && nType != 6 && nType != 7)
+                    nProjectileType = (uint8_t)nType;
+            }
+        }
+
+        s_BroadcastSafeProjectileHook->CallOriginal<void>(pThis, oidOriginator, oidTarget, vOriginator, vTarget, nDelta,
+            nProjectileType, nSpellID, nAttackResult, nProjectilePathType);
+    }, Hooks::Order::Late);
 
 
 // EquipMostDamagingRangedWeapon (ActionEquipMostDamagingRanged, and the AI's own

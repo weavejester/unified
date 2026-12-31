@@ -44,6 +44,7 @@ Each switch is logged at plugin load. Measured together on the dev module (2026-
 | `LOADOUT_DORMANT` | int | Item | 1 = Dormant: none of its properties reach its wearer (see below) |
 | `NO_BUDGE` | int | Creature | No longer read: the budge is off for every creature (see below) |
 | `POSE_POSED` | int | Creature | 1 = Holding a pose: barter with them answers "busy" (see RefreshPlayerListEntry) |
+| `PROJECTILE_TYPE` | int | Creature | The projectile its shots and throws are drawn as, a `DamageRangedProjectile` of `ammunitiontypes.2da`; 0 or unset = the item's own (see "No ammunition") |
 | `CAST_DECOY` | object | Creature | A hostile spell at this creature goes to the decoy named when it hides from the caster (see "A cast stops when its target hides") |
 | `CAST_DECOY_FROM`, `CAST_DECOY_TARGET` | object | Creature | Set by the plugin on a caster whose cast went to a decoy, for `pw_cast_decoy`: the old target and the decoy |
 | `QUICKENED_USE` | int | Item | 1 = the item's uses go two to a round, as a Quickened spell (see "Quickened item uses"). Read when each use's action starts; the module sets or clears it for every use |
@@ -111,8 +112,11 @@ need something there are hooked:
   `ActionEquipMostDamagingRanged` and the AI would never draw one.
 
 Real ammunition in the slot still counts: an NPC with fire arrows shoots fire arrows, and deals their
-damage. A Weapon Rune's element is not on any item, so the module sets it with
-`NWNX_Creature_OverrideRangedProjectileVFX` (`SetRuneDamageType` in `pw_inc_elemental`).
+damage. A Weapon Rune's element is not on any item, so the module names the projectile in the creature's
+`PROJECTILE_TYPE` local (`SetRuneDamageType` in `pw_inc_elemental`), and a hook on
+`CNWSObject::BroadcastSafeProjectile` sends that instead. It is a `DamageRangedProjectile` of
+`ammunitiontypes.2da`: 1 to 5 are the base game's elements, 6 and 7 are the engine's own for spells, and
+the module's own begin at 8. The engine sends a client older than 8193.36.4 the plain projectile for those.
 
 **The module and the plugin must be deployed together.** A module that has stopped giving launchers the
 property, on a server without these hooks, has bows that cannot fire.
