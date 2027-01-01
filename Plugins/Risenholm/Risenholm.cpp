@@ -3722,8 +3722,8 @@ static Hooks::Hook s_BroadcastCombatStateToPartyHook = Hooks::HookFunction(
 // value in the object's NWNX storage under a key made from the player's id,
 // and each hooks CNWSMessage::ComputeGameObjectUpdateForObject, which runs for
 // every player and every object in every update, to look for it. So every one
-// of those runs built four keys and made four searches, and POS::Get copies the
-// whole map it searches (`auto map = pOS->GetIntMap()`), for the handful of
+// of those runs built four keys and made four searches, and POS::Get copied the
+// whole map it searched (`auto map = pOS->GetIntMap()`, a reference since), for the handful of
 // objects that ever hold an override. On prod that was 2.6% of the main thread
 // in a crowd and about a fifth of the client update path when quiet
 // (2027-01-01).
