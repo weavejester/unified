@@ -578,6 +578,27 @@ string NWNX_Risenholm_GetTextBubbleOverrideFor(object oObject, object oViewer);
 /// @brief Remove every per-viewer text bubble override on oObject, and every one oObject sees.
 void NWNX_Risenholm_ClearTextBubbleOverrides(object oObject);
 
+/// @brief Show oPlayer alone a looping visual effect on oTarget, as NWNX_Player_ApplyLoopingVisualEffectToObject
+/// does: a toggle, so a second call with the same effect takes it off, and a negative nVisualEffect takes
+/// them all off. Kept in oTarget's NWNX storage as that one keeps its own, but found without a search of
+/// every object in every update (the plugin's README, "Per-player overrides"). Call these through
+/// pw_inc_plrovr, which falls back to NWNX_Player's on an older plugin.
+void NWNX_Risenholm_ApplyLoopingVisualEffectToObject(object oPlayer, object oTarget, int nVisualEffect);
+
+/// @brief As NWNX_Player_SetObjectUiDiscoveryMaskOverride. A negative nMask takes the override off.
+void NWNX_Risenholm_SetObjectUiDiscoveryMaskOverride(object oPlayer, object oObject, int nMask);
+
+/// @brief As NWNX_Player_SetObjectMouseCursorOverride. A negative nCursor takes the override off.
+void NWNX_Risenholm_SetObjectMouseCursorOverride(object oPlayer, object oObject, int nCursor);
+
+/// @brief As NWNX_Player_SetObjectHiliteColorOverride: nColour is 0xRRGGBB, and a negative one takes the
+/// override off.
+void NWNX_Risenholm_SetObjectHiliteColorOverride(object oPlayer, object oObject, int nColour);
+
+/// @brief TRUE when this build of the plugin has the four per-player overrides above. An older build logs
+/// an error for the call and gives 0, so ask once a module load and keep the answer.
+int NWNX_Risenholm_GetPlayerOverridesSupported();
+
 /// @brief Set oStore's markup, as NWNX_Store_SetMarkUp does, but up to 30000.
 /// @note Use this and NOT NWNX_Store_SetMarkUp, which refuses anything above 1000, throwing and
 /// leaving the store at its old markup. The engine itself takes up to 32767 less the customer's
@@ -1254,4 +1275,42 @@ void NWNX_Risenholm_SetCastData(string sCastData)
 {
     NWNXPushString(sCastData);
     NWNXCall(NWNX_Risenholm, "SetCastData");
+}
+
+void NWNX_Risenholm_ApplyLoopingVisualEffectToObject(object oPlayer, object oTarget, int nVisualEffect)
+{
+    NWNXPushInt(nVisualEffect);
+    NWNXPushObject(oTarget);
+    NWNXPushObject(oPlayer);
+    NWNXCall(NWNX_Risenholm, "ApplyLoopingVisualEffectToObject");
+}
+
+void NWNX_Risenholm_SetObjectUiDiscoveryMaskOverride(object oPlayer, object oObject, int nMask)
+{
+    NWNXPushInt(nMask);
+    NWNXPushObject(oObject);
+    NWNXPushObject(oPlayer);
+    NWNXCall(NWNX_Risenholm, "SetObjectUiDiscoveryMaskOverride");
+}
+
+void NWNX_Risenholm_SetObjectMouseCursorOverride(object oPlayer, object oObject, int nCursor)
+{
+    NWNXPushInt(nCursor);
+    NWNXPushObject(oObject);
+    NWNXPushObject(oPlayer);
+    NWNXCall(NWNX_Risenholm, "SetObjectMouseCursorOverride");
+}
+
+void NWNX_Risenholm_SetObjectHiliteColorOverride(object oPlayer, object oObject, int nColour)
+{
+    NWNXPushInt(nColour);
+    NWNXPushObject(oObject);
+    NWNXPushObject(oPlayer);
+    NWNXCall(NWNX_Risenholm, "SetObjectHiliteColorOverride");
+}
+
+int NWNX_Risenholm_GetPlayerOverridesSupported()
+{
+    NWNXCall(NWNX_Risenholm, "GetPlayerOverridesSupported");
+    return NWNXPopInt();
 }

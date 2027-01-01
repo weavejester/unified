@@ -428,6 +428,23 @@ instead and keeps those whose creature is of the same faction and on its member 
 creatures the walk finds: a creature's faction and the list change together (`CNWSFaction::AddMember`).
 `NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST_VERIFY` makes the walk as well and logs any difference.
 
+### Per-player overrides
+
+`NWNX_Risenholm_ApplyLoopingVisualEffectToObject`, `_SetObjectUiDiscoveryMaskOverride`,
+`_SetObjectMouseCursorOverride`, and `_SetObjectHiliteColorOverride` do what the NWNX_Player functions
+of the same names do, with the same arguments: one player is shown a looping visual effect (a toggle; a
+negative id clears them all), a discovery mask, a mouse cursor, or a highlight colour on an object,
+and a negative value takes it off. `NWNX_Risenholm_GetPlayerOverridesSupported` returns 1.
+
+NWNX_Player's four each hook `CNWSMessage::ComputeGameObjectUpdateForObject`, which runs for every
+player and every object in every update, build a text key from the player's id, and search the
+object's storage for it, and `POS::Get` copies the map it searches. That was 2.6% of the main thread
+in a crowd on prod and about a fifth of the client update path when quiet (2027-01-01). These share
+one hook, which first asks a table of object ids whether the object holds any override. The values
+are kept in the object's storage as NWNX_Player's are, so they are dropped with the object and carried
+through a relog's TURD in the same way. NWNX_Player installs each of its hooks on the first call of
+its function, so a module that calls only these never has them.
+
 ### SetObjectUpdateMessageLimit
 
 `NWNX_Risenholm_SetObjectUpdateMessageLimit(nLimit)` sets the most bytes of game object updates the

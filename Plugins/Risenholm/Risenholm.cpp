@@ -3590,6 +3590,268 @@ static Hooks::Hook s_BroadcastCombatStateToPartyHook = Hooks::HookFunction(
         }
     }, Hooks::Order::Early);
 
+// ---------------------------------------------------------------------------
+// Per-player overrides on an object, without a search for every object
+// ---------------------------------------------------------------------------
+//
+// NWNX_Player shows one player a looping visual effect, a discovery mask, a
+// mouse cursor, or a highlight colour on an object that nobody else sees
+// (ApplyLoopingVisualEffectToObject, SetObjectUiDiscoveryMaskOverride,
+// SetObjectMouseCursorOverride, SetObjectHiliteColorOverride). Each keeps its
+// value in the object's NWNX storage under a key made from the player's id,
+// and each hooks CNWSMessage::ComputeGameObjectUpdateForObject, which runs for
+// every player and every object in every update, to look for it. So every one
+// of those runs built four keys and made four searches, and POS::Get copies the
+// whole map it searches (`auto map = pOS->GetIntMap()`), for the handful of
+// objects that ever hold an override. On prod that was 2.6% of the main thread
+// in a crowd and about a fifth of the client update path when quiet
+// (2027-01-01).
+//
+// These are the same four, kept the same way (in the object's storage, under
+// our own keys, so they are made, carried through a relog's TURD, and dropped
+// exactly as NWNX_Player's are, which pw_inc_vfx's record beside them relies
+// on), with one hook between them that first asks a table of object ids
+// whether the object holds any override at all. That is one search by number
+// for every other object. The table counts the overrides on each object and
+// outlives the storage only for an object that is gone, which is never asked
+// about again; a player character keeps its id through a relog.
+//
+// The looping effects are a comma-separated text rather than the pointer to a
+// set that NWNX_Player keeps, so the storage owns them outright and a TURD's
+// copy is a copy.
+//
+// NWNX_Player installs each hook the first time its function is called, so a
+// module that calls these instead never pays for those.
+
+static const char *const PLAYER_OVERRIDE_EFFECTS   = "PLO_V";
+static const char *const PLAYER_OVERRIDE_DISCOVERY = "PLO_D";
+static const char *const PLAYER_OVERRIDE_CURSOR    = "PLO_C";
+static const char *const PLAYER_OVERRIDE_HILITE    = "PLO_H";
+
+// How many overrides each object holds, for any player.
+static std::unordered_map<ObjectID, int32_t> s_PlayerOverrideObjects;
+
+static void CountPlayerOverride(ObjectID oidObject, bool bBefore, bool bAfter)
+{
+    if (bBefore == bAfter)
+        return;
+
+    if (bAfter)
+    {
+        s_PlayerOverrideObjects[oidObject]++;
+        return;
+    }
+
+    auto it = s_PlayerOverrideObjects.find(oidObject);
+    if (it != s_PlayerOverrideObjects.end() && --it->second <= 0)
+        s_PlayerOverrideObjects.erase(it);
+}
+
+static std::vector<uint16_t> ParsePlayerOverrideEffects(const std::string &sList)
+{
+    std::vector<uint16_t> effects;
+    size_t nAt = 0;
+
+    while (nAt < sList.size())
+    {
+        size_t nEnd = sList.find(',', nAt);
+        if (nEnd == std::string::npos)
+            nEnd = sList.size();
+        if (nEnd > nAt)
+            effects.push_back((uint16_t)std::strtol(sList.substr(nAt, nEnd - nAt).c_str(), nullptr, 10));
+        nAt = nEnd + 1;
+    }
+
+    return effects;
+}
+
+static void SetPlayerOverrideInt(CNWSPlayer *pPlayer, ObjectID oidTarget, const char *sKind, int32_t nValue)
+{
+    auto *pTarget = Utils::AsNWSObject(Utils::GetGameObject(oidTarget));
+    if (!pTarget)
+        return;
+
+    const std::string sKey = sKind + Utils::ObjectIDToString(pPlayer->m_oidNWSObject);
+    const bool bBefore = pTarget->nwnxGet<int>(sKey).has_value();
+
+    if (nValue < 0)
+        pTarget->nwnxRemove(sKey);
+    else
+        pTarget->nwnxSet(sKey, nValue);
+
+    CountPlayerOverride(oidTarget, bBefore, nValue >= 0);
+}
+
+static Hooks::Hook s_PlayerOverrideComputeHook = Hooks::HookFunction(&CNWSMessage::ComputeGameObjectUpdateForObject,
+    +[](CNWSMessage *pThis, CNWSPlayer *pPlayer, CNWSObject *pPlayerGameObject, CGameObjectArray *pGameObjectArray,
+        ObjectID oidObjectToUpdate) -> void
+    {
+        auto CallOriginal = [&]()
+        {
+            s_PlayerOverrideComputeHook->CallOriginal<void>(pThis, pPlayer, pPlayerGameObject, pGameObjectArray,
+                oidObjectToUpdate);
+        };
+
+        if (s_PlayerOverrideObjects.empty() || !pPlayer ||
+            s_PlayerOverrideObjects.find(oidObjectToUpdate) == s_PlayerOverrideObjects.end())
+        {
+            CallOriginal();
+            return;
+        }
+
+        auto *pObject = Utils::AsNWSObject(Utils::GetGameObject(oidObjectToUpdate));
+        if (!pObject)
+        {
+            CallOriginal();
+            return;
+        }
+
+        const std::string sViewer = Utils::ObjectIDToString(pPlayer->m_oidNWSObject);
+        auto sEffects = pObject->nwnxGet<std::string>(PLAYER_OVERRIDE_EFFECTS + sViewer);
+        auto nMask    = pObject->nwnxGet<int>(PLAYER_OVERRIDE_DISCOVERY + sViewer);
+        auto nCursor  = pObject->nwnxGet<int>(PLAYER_OVERRIDE_CURSOR + sViewer);
+        auto nHilite  = pObject->nwnxGet<int>(PLAYER_OVERRIDE_HILITE + sViewer);
+
+        // Each is put on the object for the length of this one player's look at
+        // it and taken off again, as NWNX_Player's hooks do.
+        std::vector<uint16_t> effects;
+        if (sEffects)
+            effects = ParsePlayerOverrideEffects(*sEffects);
+
+        for (auto nEffect : effects)
+            pObject->AddLoopingVisualEffect(nEffect, Constants::OBJECT_INVALID, 0);
+
+        if (nMask)
+            std::swap(*nMask, pObject->m_nUiDiscoveryMask);
+
+        if (nCursor)
+            std::swap(*nCursor, pObject->m_nMouseCursor);
+
+        Vector vHilite = {};
+        if (nHilite)
+        {
+            vHilite.x = (float)((*nHilite >> 16) & 0xFF) / 255.0f; // R
+            vHilite.y = (float)((*nHilite >> 8) & 0xFF) / 255.0f;  // G
+            vHilite.z = (float)(*nHilite & 0xFF) / 255.0f;         // B
+            std::swap(vHilite, pObject->m_vHiliteColor);
+        }
+
+        CallOriginal();
+
+        if (nHilite)
+            std::swap(vHilite, pObject->m_vHiliteColor);
+
+        if (nCursor)
+            std::swap(*nCursor, pObject->m_nMouseCursor);
+
+        if (nMask)
+            std::swap(*nMask, pObject->m_nUiDiscoveryMask);
+
+        for (auto nEffect : effects)
+            pObject->RemoveLoopingVisualEffect(nEffect);
+    }, Hooks::Order::Early);
+
+// As NWNX_Player_ApplyLoopingVisualEffectToObject: nVisualEffect goes on if it
+// is off and off if it is on, and a negative one takes them all off.
+NWNX_EXPORT ArgumentStack ApplyLoopingVisualEffectToObject(ArgumentStack&& args)
+{
+    if (auto *pPlayer = Utils::PopPlayer(args))
+    {
+        const auto oidTarget = args.extract<ObjectID>();
+          ASSERT_OR_THROW(oidTarget != Constants::OBJECT_INVALID);
+        const auto nVisualEffect = args.extract<int32_t>();
+          ASSERT_OR_THROW(nVisualEffect <= 65535);
+
+        if (auto *pTarget = Utils::AsNWSObject(Utils::GetGameObject(oidTarget)))
+        {
+            const std::string sKey = PLAYER_OVERRIDE_EFFECTS + Utils::ObjectIDToString(pPlayer->m_oidNWSObject);
+            const auto sStored = pTarget->nwnxGet<std::string>(sKey);
+
+            std::vector<uint16_t> effects;
+            if (sStored)
+                effects = ParsePlayerOverrideEffects(*sStored);
+
+            if (nVisualEffect < 0)
+            {
+                effects.clear();
+            }
+            else
+            {
+                auto it = std::find(effects.begin(), effects.end(), (uint16_t)nVisualEffect);
+                if (it != effects.end())
+                    effects.erase(it);
+                else
+                    effects.push_back((uint16_t)nVisualEffect);
+            }
+
+            if (effects.empty())
+            {
+                pTarget->nwnxRemove(sKey);
+            }
+            else
+            {
+                std::string sList;
+                for (auto nEffect : effects)
+                    sList += (sList.empty() ? "" : ",") + std::to_string(nEffect);
+                pTarget->nwnxSet(sKey, sList);
+            }
+
+            CountPlayerOverride(oidTarget, sStored.has_value(), !effects.empty());
+        }
+    }
+
+    return {};
+}
+
+NWNX_EXPORT ArgumentStack SetObjectUiDiscoveryMaskOverride(ArgumentStack&& args)
+{
+    if (auto *pPlayer = Utils::PopPlayer(args))
+    {
+        const auto oidTarget = args.extract<ObjectID>();
+          ASSERT_OR_THROW(oidTarget != Constants::OBJECT_INVALID);
+        const auto nMask = args.extract<int32_t>();
+
+        SetPlayerOverrideInt(pPlayer, oidTarget, PLAYER_OVERRIDE_DISCOVERY, nMask);
+    }
+
+    return {};
+}
+
+NWNX_EXPORT ArgumentStack SetObjectMouseCursorOverride(ArgumentStack&& args)
+{
+    if (auto *pPlayer = Utils::PopPlayer(args))
+    {
+        const auto oidTarget = args.extract<ObjectID>();
+          ASSERT_OR_THROW(oidTarget != Constants::OBJECT_INVALID);
+        const auto nCursor = args.extract<int32_t>();
+
+        SetPlayerOverrideInt(pPlayer, oidTarget, PLAYER_OVERRIDE_CURSOR, nCursor);
+    }
+
+    return {};
+}
+
+NWNX_EXPORT ArgumentStack SetObjectHiliteColorOverride(ArgumentStack&& args)
+{
+    if (auto *pPlayer = Utils::PopPlayer(args))
+    {
+        const auto oidTarget = args.extract<ObjectID>();
+          ASSERT_OR_THROW(oidTarget != Constants::OBJECT_INVALID);
+        const auto nColour = args.extract<int32_t>();
+          ASSERT_OR_THROW(nColour <= 0xFFFFFF);
+
+        SetPlayerOverrideInt(pPlayer, oidTarget, PLAYER_OVERRIDE_HILITE, nColour);
+    }
+
+    return {};
+}
+
+// 1, so the module can tell a build that has these from one that does not.
+NWNX_EXPORT ArgumentStack GetPlayerOverridesSupported(ArgumentStack&&)
+{
+    return (int32_t)1;
+}
+
 // CNWSCreature::SetPVPPlayerLikesMe only MUTATES an entry it already finds in
 // m_pPVPList -- it never inserts one -- and GetPVPPlayerLikesMe returns TRUE
 // ("likes me") on a miss. The only caller of AddToPVPList in the whole binary is
