@@ -3298,6 +3298,132 @@ NWNX_EXPORT ArgumentStack GetFactionReputationLocked(ArgumentStack&& args)
     return (int32_t)s_ReputationLockedFactions.count(args.extract<int32_t>());
 }
 
+// ---------------------------------------------------------------------------
+// One personal dislike per enemy, not one per swing
+// ---------------------------------------------------------------------------
+//
+// The dislikes above are kept on the one disliked, in
+// m_pPersonalReputationList, and CNWSCreature::AddToPersonalReputationList
+// appends without looking for one already there (8193.37, 0x4c6410). So every
+// swing at a monster adds an entry for it and for each ally watching, each
+// good for 180 s, and CalculatePersonalReputationAdjustment walks the whole
+// list for every enemy check made on that attacker: the AI's searches for a
+// target, and every creature in every player's object updates.
+//
+// On prod (2027-01-01, some 36 players on one Aggravator) that walk was 8 to
+// 11% of the main thread. On dev, 20 attackers on 40 goblins, one GetReputation
+// went from 0.1 to 1.0 us in 44 s, and back to 0.1 with the lists cleared.
+//
+// So a new dislike takes the place of the same one from before: same creature,
+// amount, and duration, decaying alike. Only where the other's faction counts
+// the attacker an enemy without any personal dislike, and the other holds no
+// personal liking for them either, because there the extra entries change no
+// answer. Anywhere else they do: they add up, and each fades on its own, so a
+// neutral creature hit five times stays hostile for longer than one hit once.
+// Those keep stacking as stock.
+//
+// Switch: NWNX_RISENHOLM_MERGE_PERSONAL_REPUTATION (bool, default true).
+
+static bool GetMergePersonalReputation()
+{
+    static const bool s_bOn = []() -> bool
+    {
+        bool b = Config::Get<bool>("MERGE_PERSONAL_REPUTATION", true);
+        LOG_INFO("Merging repeated personal dislikes: %s", b ? "on" : "off");
+        return b;
+    }();
+
+    return s_bOn;
+}
+
+static const bool s_bMergePersonalReputationLogged = (GetMergePersonalReputation(), true);
+
+// Whether pOther's faction counts pCreature an enemy (10 or less, as the
+// engine has it) with every personal feeling left out. GetCreatureReputation
+// adds an associate's own to its master's, so each one's is taken off again.
+static bool GetIsEnemyByFaction(CNWSCreature *pCreature, CNWSCreature *pOther)
+{
+    if (!pOther->m_pStats)
+        return false;
+
+    auto *pServer = Globals::AppManager()->m_pServerExoApp;
+    int32_t nReputation = pCreature->GetCreatureReputation(pOther->m_idSelf, pOther->m_pStats->m_nFactionId);
+
+    for (int32_t i = 0; pCreature && i < 4; i++)
+    {
+        const int32_t nPersonal = pCreature->CalculatePersonalReputationAdjustment(pOther->m_idSelf);
+
+        // A master it likes, as one who charmed it: no enemy by faction alone.
+        if (nPersonal > 0)
+            return false;
+
+        nReputation -= nPersonal;
+        pCreature = pServer->GetCreatureByGameObjectID(pCreature->m_oidMaster);
+    }
+
+    return nReputation <= 10;
+}
+
+static_assert(sizeof(CNWSPersonalReputation) == 0x18);
+static_assert(offsetof(CNWSPersonalReputation, m_oidCreature) == 0x10);
+static_assert(offsetof(CNWSPersonalReputation, m_nAmount) == 0x14);
+static_assert(offsetof(CNWSCreature, m_pPersonalReputationList) == 0x928);
+static_assert(offsetof(CNWSCreature, m_oidMaster) == 0x8f4);
+static Hooks::Hook s_AddToPersonalReputationListHook = Hooks::HookFunction(
+    &CNWSCreature::AddToPersonalReputationList,
+    +[](CNWSCreature *thisPtr, ObjectID oidOther, int32_t nAdjustment, BOOL bValueDecays, float fDurationInSeconds) -> void
+    {
+        auto *pList = thisPtr->m_pPersonalReputationList;
+        const int32_t nBefore = pList ? pList->num : 0;
+
+        // The engine's own conditions decide whether there is an entry at all.
+        s_AddToPersonalReputationListHook->CallOriginal<void>(thisPtr, oidOther, nAdjustment, bValueDecays, fDurationInSeconds);
+
+        if (!GetMergePersonalReputation() || !pList || pList->num != nBefore + 1 || nAdjustment >= 0 || !bValueDecays)
+            return;
+
+        // The older entry that the last one repeats. -1 if there is none, or if
+        // the other holds any liking for this creature.
+        auto FindRepeated = [&]() -> int32_t
+        {
+            const auto &last = pList->element[pList->num - 1];
+            int32_t nFound = -1;
+
+            for (int32_t i = pList->num - 2; i >= 0; i--)
+            {
+                const auto &entry = pList->element[i];
+
+                if (entry.m_oidCreature != oidOther)
+                    continue;
+                if (entry.m_nAmount > 0)
+                    return -1;
+                if (entry.m_nAmount == last.m_nAmount && entry.m_bValueDecays == last.m_bValueDecays &&
+                    entry.m_nDurationInSeconds == last.m_nDurationInSeconds)
+                    nFound = i;
+            }
+
+            return nFound;
+        };
+
+        if (FindRepeated() < 0)
+            return;
+
+        auto *pOther = Globals::AppManager()->m_pServerExoApp->GetCreatureByGameObjectID(oidOther);
+
+        if (!pOther || !GetIsEnemyByFaction(thisPtr, pOther))
+            return;
+
+        // Looked for again: the reads above drop entries that have run out,
+        // which moves the ones after them. The new one cannot have.
+        const int32_t nRepeated = FindRepeated();
+
+        if (nRepeated < 0)
+            return;
+
+        pList->element[nRepeated] = pList->element[pList->num - 1];
+        pList->num--;
+    }, Hooks::Order::Early);
+
 // CNWSCreature::SetPVPPlayerLikesMe only MUTATES an entry it already finds in
 // m_pPVPList -- it never inserts one -- and GetPVPPlayerLikesMe returns TRUE
 // ("likes me") on a miss. The only caller of AddToPVPList in the whole binary is

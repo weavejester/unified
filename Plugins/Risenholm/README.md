@@ -15,6 +15,7 @@
 | `NWNX_RISENHOLM_RUNSCRIPT_REMOVE_ON_DESTROY` | true/false | Runs the ON_REMOVED script of every `EffectRunScript` on a non-player creature when the creature is destroyed. The engine frees a destroyed object's effects without their removal handlers, so without this any cleanup done in ON_REMOVED silently never happens for DestroyObject, corpse decay, or the spawn sweep. The script runs just before deletion with a valid OBJECT_SELF; anything it queues on the creature itself is lost with it. Player characters are skipped, because their effects persist in the .bic and the engine does not run ON_APPLIED when reloading them. |
 | `NWNX_RISENHOLM_STACK_ITEM_ABILITIES` | true/false | Makes every ability bonus on one item count, and every ability penalty. The engine counts only the largest of an item's effects on each ability, so +5 and +1 Strength on one item gave +5; with this on it gives +6. Spell effects keep the stock rule (only the largest of each spell's counts), and the totals are still capped by `SetAbilityBonusLimit` and `SetAbilityPenaltyLimit`. Replaces the Ability branch of `CNWSCreature::GetTotalEffectBonus`. |
 | `NWNX_RISENHOLM_STACK_ITEM_SAVES` | true/false | Default true. The same for saving throws: every save bonus on one item that applies to a roll counts, and every penalty. The engine counts only the largest, so +3 Will and +4 against mind-affecting on one item gave +4 against a mind effect; with this on it gives +7. Spell effects keep the stock rule, and the totals are still capped by `SetSavingThrowBonusLimit`. Replaces the SavingThrow branch of `CNWSCreature::GetTotalEffectBonus`. |
+| `NWNX_RISENHOLM_MERGE_PERSONAL_REPUTATION` | true/false | Default true. A creature that attacks an enemy again renews that enemy's personal dislike instead of adding another. See "One personal dislike per enemy" below. |
 | `NWNX_RISENHOLM_LOG_NUI` | true/false | Logs every NUI window the server sends a client (`NUI create:`) and every group layout it replaces (`NUI layout:`), with the character, account, window id, token, and calling script. A window with malformed JSON fails only on the client, as an error box reading `json.exception.type_error...`, and the server logs nothing, so these lines are the way to tell which window a player hit. Hooks `CNWSMessage::SendServerToPlayerNui_Create` and `_SetLayout` by symbol. |
 | `NWNX_RISENHOLM_KEEP_ROUND_ON_RETARGET` | true/false | A creature whose attack action is cleared mid-round keeps the round's unfired attacks and makes them, on schedule, against whatever it attacks next in that round. See "A change of target keeps the combat round" below. |
 | `NWNX_RISENHOLM_CAST_CUTS_ROUND` | 0/1/2 | A player's spell cast or item use during an attack round starts at once instead of waiting for the round to end. 0 (default) off; 1 the rest of the attack round is forgiven; 2 the rest is added to the spell round. See "A spell cast or item use in an attack round starts at once" below. |
@@ -393,6 +394,22 @@ whoever it is handed, and the stock answer to the `NW_ATTACK_MY_TARGET` shout is
 `pw_inc_factlock.nss`. Seen on the dev server 2026-11-26 with a Merchant attacking a Commoner: locked,
 the victim's and a watching Commoner's reputation of the attacker stayed at 50 and neither moved;
 unlocked, both fell to 0, the victim fled, and the witness attacked.
+
+### One personal dislike per enemy
+
+`CServerAIMaster::AdjustTargetAndWitnessReputations` (above) runs on every swing, and
+`CNWSCreature::AddToPersonalReputationList` appends an entry to the attacker's list for the victim
+and for each witness without looking for one already there. Each lasts 180 s, and
+`CalculatePersonalReputationAdjustment` walks the list on every enemy check made on that attacker.
+On prod (2027-01-01, about 36 players in one fight) the walk was 8 to 11% of the main thread; on
+dev, 20 attackers on 40 goblins, one `GetReputation` went from 0.1 to 1.0 us in 44 s.
+
+With `NWNX_RISENHOLM_MERGE_PERSONAL_REPUTATION` on (the default), a new dislike replaces the same
+one from before (same creature, amount, and duration), so the list holds one entry for each
+creature fought instead of one for each swing. Only when that creature's faction counts the
+attacker an enemy with personal feelings left out, and it holds no personal liking for them
+(`SetIsTemporaryFriend`, charm): there the extra entries change no answer. Everywhere else they
+add up and keep a creature hostile for longer, so they stack as stock.
 
 ### SetObjectUpdateMessageLimit
 
