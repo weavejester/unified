@@ -3973,6 +3973,238 @@ NWNX_EXPORT ArgumentStack GetPlayerOverridesSupported(ArgumentStack&&)
     return (int32_t)1;
 }
 
+// ---------------------------------------------------------------------------
+// Whose delayed calls the time goes on
+// ---------------------------------------------------------------------------
+//
+// DelayCommand, AssignCommand, and ActionDoCommand each set a piece of a
+// script aside to run later, and the engine runs every one of those through
+// CVirtualMachine::RunScriptSituation. NWNX_Profiler times scripts, which go
+// through RunScript, and none of these: their time shows only as the self
+// time of whichever engine zone they ran in, AIMasterUpdateState as a rule.
+// On prod with some 36 players in one fight, about 12% of the main thread ran
+// in them and nothing could say whose they were (2027-01-01).
+//
+// This times each one, and keeps for every place one was made (the script's
+// name and the offset in it where the delayed code starts) how many ran, how
+// long they took in all, and how long the slowest took. A call's "own" time
+// is its time less the scripts it ran in turn (ExecuteScript, an event's
+// script), which the profiler has under their own names already.
+//
+// Every ten seconds the table is emptied. It is logged first (DELAYED), the
+// eight places that took the longest, if the server ran slow in those ten
+// seconds, under DELAYED_CALLS_BELOW_TICKS ticks a second, or if one call
+// took DELAYED_CALLS_SLOW_MS or longer.
+//
+// scripts/ncs_where.py in the module's repository names the function that an
+// offset is in.
+//
+// RunScriptSituation frees the situation it is given, so the name is read
+// before the call. The cost is two clock reads and one table search a call,
+// and a test of one number for every script run.
+//
+// Switches: NWNX_RISENHOLM_TIME_DELAYED_CALLS (bool, default true),
+// NWNX_RISENHOLM_DELAYED_CALLS_BELOW_TICKS (int, default 40; 0 never logs for
+// slowness, and a number above the server's tick rate logs every ten seconds),
+// and NWNX_RISENHOLM_DELAYED_CALLS_SLOW_MS (int, default 100; 0 for never).
+
+struct DelayedCallSettings
+{
+    bool bOn;
+    int32_t nBelowTicks;
+    int32_t nSlowMs;
+};
+
+static const DelayedCallSettings &GetDelayedCallSettings()
+{
+    static const DelayedCallSettings s_Settings = []() -> DelayedCallSettings
+    {
+        DelayedCallSettings c;
+        c.bOn = Config::Get<bool>("TIME_DELAYED_CALLS", true);
+        c.nBelowTicks = std::max(0, Config::Get<int>("DELAYED_CALLS_BELOW_TICKS", 40));
+        c.nSlowMs = std::max(0, Config::Get<int>("DELAYED_CALLS_SLOW_MS", 100));
+
+        if (c.bOn)
+            LOG_INFO("Timing delayed calls: on (logged under %d ticks a second, or for a call of %d ms)",
+                     c.nBelowTicks, c.nSlowMs);
+        else
+            LOG_INFO("Timing delayed calls: off");
+
+        return c;
+    }();
+
+    return s_Settings;
+}
+
+static const bool s_bDelayedCallsLogged = (GetDelayedCallSettings(), true);
+
+struct DelayedCallEntry
+{
+    std::string sScript;
+    int32_t  nOffset = 0;
+    uint32_t nCalls = 0;
+    uint64_t nTotalNs = 0;
+    uint64_t nOwnNs = 0;
+    uint64_t nSlowestNs = 0;
+};
+
+// By a hash of the script's name and the offset, so that a call looks its
+// place up without building a key.
+static std::unordered_map<uint64_t, DelayedCallEntry> s_DelayedCalls;
+
+static int32_t  s_nDelayedCallDepth = 0;     // calls being timed, one inside another
+static int32_t  s_nDelayedScriptDepth = 0;   // scripts running inside the innermost of them
+static uint64_t s_nDelayedScriptNs = 0;      // and how long its scripts have taken so far
+static uint64_t s_nDelayedSlowestNs = 0;     // the slowest call since the table was emptied
+static uint32_t s_nDelayedFrames = 0;        // frames since then
+static std::chrono::steady_clock::time_point s_tDelayedWindow = std::chrono::steady_clock::now();
+
+static uint64_t DelayedNsSince(std::chrono::steady_clock::time_point tStart)
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - tStart).count();
+}
+
+static Hooks::Hook s_DelayedCallHook = Hooks::HookFunction(&CVirtualMachine::RunScriptSituation,
+    +[](CVirtualMachine *pThis, void *pScriptSituation, ObjectID oid, BOOL bOidValid) -> BOOL
+    {
+        if (!GetDelayedCallSettings().bOn || !pScriptSituation)
+            return s_DelayedCallHook->CallOriginal<BOOL>(pThis, pScriptSituation, oid, bOidValid);
+
+        // Read now: the engine frees the situation before it returns.
+        const auto *pScript = static_cast<CVirtualMachineScript*>(pScriptSituation);
+        const int32_t nOffset = pScript->m_nInstructPtr;
+        const char *pName = pScript->m_sScriptName.CStr();
+        char sName[40];
+        std::strncpy(sName, pName ? pName : "", sizeof(sName) - 1);
+        sName[sizeof(sName) - 1] = 0;
+
+        // One situation does not run inside another, as far as is known. If
+        // one ever does, each keeps its own count of the scripts it ran.
+        const uint64_t nOuterScriptNs = s_nDelayedScriptNs;
+        const int32_t nOuterScriptDepth = s_nDelayedScriptDepth;
+        s_nDelayedScriptNs = 0;
+        s_nDelayedScriptDepth = 0;
+        s_nDelayedCallDepth++;
+
+        const auto tStart = std::chrono::steady_clock::now();
+        const BOOL bResult = s_DelayedCallHook->CallOriginal<BOOL>(pThis, pScriptSituation, oid, bOidValid);
+        const uint64_t nNs = DelayedNsSince(tStart);
+        const uint64_t nScriptNs = std::min(nNs, s_nDelayedScriptNs);
+
+        s_nDelayedCallDepth--;
+        s_nDelayedScriptNs = nOuterScriptNs;
+        s_nDelayedScriptDepth = nOuterScriptDepth;
+
+        // FNV-1a.
+        uint64_t nKey = 1469598103934665603ULL;
+        for (const char *p = sName; *p; p++)
+            nKey = (nKey ^ (uint8_t)*p) * 1099511628211ULL;
+        nKey = (nKey ^ (uint32_t)nOffset) * 1099511628211ULL;
+
+        auto &entry = s_DelayedCalls[nKey];
+        if (!entry.nCalls)
+        {
+            entry.sScript = sName;
+            entry.nOffset = nOffset;
+        }
+
+        entry.nCalls++;
+        entry.nTotalNs += nNs;
+        entry.nOwnNs += nNs - nScriptNs;
+        entry.nSlowestNs = std::max(entry.nSlowestNs, nNs);
+        s_nDelayedSlowestNs = std::max(s_nDelayedSlowestNs, nNs);
+
+        return bResult;
+    }, Hooks::Order::Early);
+
+// The scripts a delayed call runs, timed from outside the outermost of them.
+static Hooks::Hook s_DelayedCallScriptHook = Hooks::HookFunction(&CVirtualMachine::RunScript,
+    +[](CVirtualMachine *pThis, CExoString *psFileName, ObjectID oid, BOOL bOidValid, int32_t nScriptEventID) -> BOOL
+    {
+        if (s_nDelayedCallDepth == 0)
+            return s_DelayedCallScriptHook->CallOriginal<BOOL>(pThis, psFileName, oid, bOidValid, nScriptEventID);
+
+        if (s_nDelayedScriptDepth++ > 0)
+        {
+            const BOOL bInner = s_DelayedCallScriptHook->CallOriginal<BOOL>(pThis, psFileName, oid, bOidValid, nScriptEventID);
+            s_nDelayedScriptDepth--;
+            return bInner;
+        }
+
+        const auto tStart = std::chrono::steady_clock::now();
+        const BOOL bResult = s_DelayedCallScriptHook->CallOriginal<BOOL>(pThis, psFileName, oid, bOidValid, nScriptEventID);
+        s_nDelayedScriptNs += DelayedNsSince(tStart);
+        s_nDelayedScriptDepth--;
+
+        return bResult;
+    }, Hooks::Order::Early);
+
+static void ReportDelayedCalls()
+{
+    const auto &settings = GetDelayedCallSettings();
+    if (!settings.bOn)
+        return;
+
+    s_nDelayedFrames++;
+
+    const auto tNow = std::chrono::steady_clock::now();
+    const auto tElapsed = tNow - s_tDelayedWindow;
+    if (tElapsed < std::chrono::seconds(10))
+        return;
+
+    const double fSeconds = std::chrono::duration<double>(tElapsed).count();
+    const double fTicks = s_nDelayedFrames / fSeconds;
+
+    const bool bSlow = settings.nBelowTicks > 0 && fTicks < settings.nBelowTicks;
+    const bool bLong = settings.nSlowMs > 0 && s_nDelayedSlowestNs >= (uint64_t)settings.nSlowMs * 1000000ULL;
+
+    if ((bSlow || bLong) && !s_DelayedCalls.empty())
+    {
+        std::vector<const DelayedCallEntry *> order;
+        uint64_t nTotalNs = 0, nOwnNs = 0, nCalls = 0;
+
+        for (const auto &kv : s_DelayedCalls)
+        {
+            order.push_back(&kv.second);
+            nTotalNs += kv.second.nTotalNs;
+            nOwnNs += kv.second.nOwnNs;
+            nCalls += kv.second.nCalls;
+        }
+
+        const size_t nShown = std::min<size_t>(8, order.size());
+        std::partial_sort(order.begin(), order.begin() + nShown, order.end(),
+            [](const DelayedCallEntry *a, const DelayedCallEntry *b) { return a->nTotalNs > b->nTotalNs; });
+
+        std::string sList;
+        char sItem[192];
+
+        for (size_t i = 0; i < nShown; i++)
+        {
+            const auto *e = order[i];
+            std::snprintf(sItem, sizeof(sItem), "%s%s+%d x%u %.1f ms (%.1f own, slowest %.1f)",
+                i ? "; " : "", e->sScript.c_str(), e->nOffset, e->nCalls,
+                e->nTotalNs / 1e6, e->nOwnNs / 1e6, e->nSlowestNs / 1e6);
+            sList += sItem;
+        }
+
+        LOG_INFO("DELAYED: %.0f s at %.0f ticks a second, %llu delayed calls from %zu places took %.0f ms (%.0f ms their own): %s",
+            fSeconds, fTicks, (unsigned long long)nCalls, order.size(), nTotalNs / 1e6, nOwnNs / 1e6, sList.c_str());
+    }
+
+    s_DelayedCalls.clear();
+    s_nDelayedSlowestNs = 0;
+    s_nDelayedFrames = 0;
+    s_tDelayedWindow = tNow;
+}
+
+static Hooks::Hook s_DelayedCallFrameHook = Hooks::HookFunction(&CServerAIMaster::UpdateState,
+    +[](CServerAIMaster *pAIMaster) -> void
+    {
+        ReportDelayedCalls();
+        s_DelayedCallFrameHook->CallOriginal<void>(pAIMaster);
+    }, Hooks::Order::Early);
+
 // CNWSCreature::SetPVPPlayerLikesMe only MUTATES an entry it already finds in
 // m_pPVPList -- it never inserts one -- and GetPVPPlayerLikesMe returns TRUE
 // ("likes me") on a miss. The only caller of AddToPVPList in the whole binary is

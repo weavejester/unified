@@ -18,6 +18,9 @@
 | `NWNX_RISENHOLM_MERGE_PERSONAL_REPUTATION` | true/false | Default true. A creature that attacks an enemy again renews that enemy's personal dislike instead of adding another. See "One personal dislike per enemy" below. |
 | `NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST` | true/false | Default true. An attack tells the attacker's and the victim's party of it by looking through the players, not through every member of the faction. See "Combat state to the party" below. |
 | `NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST_VERIFY` | true/false | Default false. Makes the engine's walk too, without acting on it, and logs any call where it finds different creatures (`COMBATSTATE`). For testing only. |
+| `NWNX_RISENHOLM_TIME_DELAYED_CALLS` | true/false | Default true. Times every delayed call (`DelayCommand`, `AssignCommand`, `ActionDoCommand`) by the place in a script that made it. See "Delayed calls, timed" below. |
+| `NWNX_RISENHOLM_DELAYED_CALLS_BELOW_TICKS` | number | Default 40. Ten seconds in which the server ran under this many ticks a second have their delayed calls logged (`DELAYED`). 0 never logs for slowness. |
+| `NWNX_RISENHOLM_DELAYED_CALLS_SLOW_MS` | number | Default 100. Ten seconds with one delayed call this long are logged too. 0 for never. |
 | `NWNX_RISENHOLM_LOG_NUI` | true/false | Logs every NUI window the server sends a client (`NUI create:`) and every group layout it replaces (`NUI layout:`), with the character, account, window id, token, and calling script. A window with malformed JSON fails only on the client, as an error box reading `json.exception.type_error...`, and the server logs nothing, so these lines are the way to tell which window a player hit. Hooks `CNWSMessage::SendServerToPlayerNui_Create` and `_SetLayout` by symbol. |
 | `NWNX_RISENHOLM_KEEP_ROUND_ON_RETARGET` | true/false | A creature whose attack action is cleared mid-round keeps the round's unfired attacks and makes them, on schedule, against whatever it attacks next in that round. See "A change of target keeps the combat round" below. |
 | `NWNX_RISENHOLM_CAST_CUTS_ROUND` | 0/1/2 | A player's spell cast or item use during an attack round starts at once instead of waiting for the round to end. 0 (default) off; 1 the rest of the attack round is forgiven; 2 the rest is added to the spell round. See "A spell cast or item use in an attack round starts at once" below. |
@@ -444,6 +447,28 @@ one hook, which first asks a table of object ids whether the object holds any ov
 are kept in the object's storage as NWNX_Player's are, so they are dropped with the object and carried
 through a relog's TURD in the same way. NWNX_Player installs each of its hooks on the first call of
 its function, so a module that calls only these never has them.
+
+### Delayed calls, timed
+
+`DelayCommand`, `AssignCommand`, and `ActionDoCommand` each set a piece of a script aside to run later,
+and the engine runs all of them through `CVirtualMachine::RunScriptSituation`. NWNX_Profiler times
+scripts, which go through `RunScript`, and none of these, so their time shows only as the self time of
+the engine zone they ran in. On prod with about 36 players in one fight they were some 12% of the main
+thread, and nothing said whose (2027-01-01).
+
+With `NWNX_RISENHOLM_TIME_DELAYED_CALLS` on (the default) each one is timed, under the script's name and
+the offset in it where the delayed code starts. Every ten seconds the figures are dropped, and logged
+first if the server ran under `NWNX_RISENHOLM_DELAYED_CALLS_BELOW_TICKS` ticks a second in them or one
+call took `NWNX_RISENHOLM_DELAYED_CALLS_SLOW_MS`:
+
+```
+DELAYED: 10 s at 14 ticks a second, 5812 delayed calls from 41 places took 1204 ms (920 ms their own): pw_mod_damage+6931 x1520 310.2 ms (300.1 own, slowest 4.1); ...
+```
+
+The eight places that took the longest are listed: how many calls, their time, how much of it was their
+own (the rest went on scripts they ran, which the profiler has under those scripts' names), and the
+slowest one. `python scripts/ncs_where.py pw_mod_damage+6931`, in the module's repository, names the
+function at an offset.
 
 ### ExtendEffectsByTag
 
