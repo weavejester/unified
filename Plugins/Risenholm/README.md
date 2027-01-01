@@ -16,6 +16,8 @@
 | `NWNX_RISENHOLM_STACK_ITEM_ABILITIES` | true/false | Makes every ability bonus on one item count, and every ability penalty. The engine counts only the largest of an item's effects on each ability, so +5 and +1 Strength on one item gave +5; with this on it gives +6. Spell effects keep the stock rule (only the largest of each spell's counts), and the totals are still capped by `SetAbilityBonusLimit` and `SetAbilityPenaltyLimit`. Replaces the Ability branch of `CNWSCreature::GetTotalEffectBonus`. |
 | `NWNX_RISENHOLM_STACK_ITEM_SAVES` | true/false | Default true. The same for saving throws: every save bonus on one item that applies to a roll counts, and every penalty. The engine counts only the largest, so +3 Will and +4 against mind-affecting on one item gave +4 against a mind effect; with this on it gives +7. Spell effects keep the stock rule, and the totals are still capped by `SetSavingThrowBonusLimit`. Replaces the SavingThrow branch of `CNWSCreature::GetTotalEffectBonus`. |
 | `NWNX_RISENHOLM_MERGE_PERSONAL_REPUTATION` | true/false | Default true. A creature that attacks an enemy again renews that enemy's personal dislike instead of adding another. See "One personal dislike per enemy" below. |
+| `NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST` | true/false | Default true. An attack tells the attacker's and the victim's party of it by looking through the players, not through every member of the faction. See "Combat state to the party" below. |
+| `NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST_VERIFY` | true/false | Default false. Makes the engine's walk too, without acting on it, and logs any call where it finds different creatures (`COMBATSTATE`). For testing only. |
 | `NWNX_RISENHOLM_LOG_NUI` | true/false | Logs every NUI window the server sends a client (`NUI create:`) and every group layout it replaces (`NUI layout:`), with the character, account, window id, token, and calling script. A window with malformed JSON fails only on the client, as an error box reading `json.exception.type_error...`, and the server logs nothing, so these lines are the way to tell which window a player hit. Hooks `CNWSMessage::SendServerToPlayerNui_Create` and `_SetLayout` by symbol. |
 | `NWNX_RISENHOLM_KEEP_ROUND_ON_RETARGET` | true/false | A creature whose attack action is cleared mid-round keeps the round's unfired attacks and makes them, on schedule, against whatever it attacks next in that round. See "A change of target keeps the combat round" below. |
 | `NWNX_RISENHOLM_CAST_CUTS_ROUND` | 0/1/2 | A player's spell cast or item use during an attack round starts at once instead of waiting for the round to end. 0 (default) off; 1 the rest of the attack round is forgiven; 2 the rest is added to the spell round. See "A spell cast or item use in an attack round starts at once" below. |
@@ -410,6 +412,21 @@ creature fought instead of one for each swing. Only when that creature's faction
 attacker an enemy with personal feelings left out, and it holds no personal liking for them
 (`SetIsTemporaryFriend`, charm): there the extra entries change no answer. Everywhere else they
 add up and keep a creature hostile for longer, so they stack as stock.
+
+### Combat state to the party
+
+`CNWSCreature::BroadcastCombatStateToParty` runs for the attacker and the victim of every attack and
+for both ends of a harmful spell. It puts the creature in combat and then, unless it is a plot object,
+walks its faction's whole member list, asking of each member whether a player is driving it; each one
+that is, in the same area and within 30 m, is put in combat and excited (`SetExcitedState`, which starts
+its battle music). A party's list is short, but an NPC faction's is every creature of that faction in
+the module (626 Hostiles on an idle dev server), walked on every swing at or by a monster: 3.4% of the
+main thread on prod with about 36 players in one fight (2027-01-01).
+
+With `NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST` on (the default) the hook looks through the players
+instead and keeps those whose creature is of the same faction and on its member list, which are the
+creatures the walk finds: a creature's faction and the list change together (`CNWSFaction::AddMember`).
+`NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST_VERIFY` makes the walk as well and logs any difference.
 
 ### SetObjectUpdateMessageLimit
 

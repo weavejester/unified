@@ -3424,6 +3424,172 @@ static Hooks::Hook s_AddToPersonalReputationListHook = Hooks::HookFunction(
         pList->num--;
     }, Hooks::Order::Early);
 
+// ---------------------------------------------------------------------------
+// Combat state to the party, without walking the whole faction
+// ---------------------------------------------------------------------------
+//
+// CNWSCreature::BroadcastCombatStateToParty runs for the attacker and the
+// victim of every attack, and for both ends of a harmful spell
+// (CNWSCreature::EventHandler, AIActionAttackObject, and
+// CNWSCombatRound::InitializeAttackActions). Read from the 8193.37 disassembly
+// at 0x45a0d0, it puts the creature in combat and then, unless it is a plot
+// object, walks its faction's whole member list, asking of each member whether
+// a player is driving it (GetClientObjectByObjectId). Each one that is, in the
+// same area and within 30 m, is put in combat and excited (SetExcitedState,
+// which looks for its nearest enemy and starts its battle music).
+//
+// A party's list is its few members. An NPC faction's is every creature of
+// that faction in the module (626 Hostiles on an idle dev server), so every
+// swing at or by a monster walked them all to find, nearly always, nobody.
+// That walk was 3.4% of the main thread on prod with some 36 players on one
+// Aggravator (2027-01-01).
+//
+// This walks the players instead, who are few, and keeps those whose creature
+// is of the same faction and on its member list. A creature's faction and the
+// list change together (CNWSFaction::AddMember takes it off its old one, and
+// NWNX_Creature_SetFaction goes through AddMember), so these are the creatures
+// the engine's walk finds.
+//
+// Switches: NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST (bool, default true),
+// and NWNX_RISENHOLM_FAST_COMBAT_STATE_BROADCAST_VERIFY (bool, default false),
+// which makes the engine's walk as well, without acting on it, and logs any
+// call where the two find different creatures (COMBATSTATE).
+
+static bool GetFastCombatStateBroadcast()
+{
+    static const bool s_bOn = []() -> bool
+    {
+        bool b = Config::Get<bool>("FAST_COMBAT_STATE_BROADCAST", true);
+        LOG_INFO("Combat state broadcast by the player list: %s", b ? "on" : "off");
+        return b;
+    }();
+
+    return s_bOn;
+}
+
+static bool GetFastCombatStateBroadcastVerify()
+{
+    static const bool s_bOn = []() -> bool
+    {
+        bool b = Config::Get<bool>("FAST_COMBAT_STATE_BROADCAST_VERIFY", false);
+        if (b)
+            LOG_INFO("Combat state broadcast: checked against the engine's walk");
+        return b;
+    }();
+
+    return s_bOn;
+}
+
+static const bool s_bFastCombatStateBroadcastLogged =
+    (GetFastCombatStateBroadcast(), GetFastCombatStateBroadcastVerify(), true);
+
+static_assert(offsetof(CNWSObject, m_oidArea) == 0xa0);
+static_assert(offsetof(CNWSObject, m_vPosition) == 0xa4);
+static_assert(offsetof(CNWSObject, m_bPlotObject) == 0xfc);
+static_assert(offsetof(CNWSPlayer, m_oidNWSObject) == 0x54);
+
+// Whether pObject is where the engine looks for pCreature's party: in the same
+// area and no more than 30 m off (900.0 at 0xb3bd18, compared squared).
+static bool GetIsInCombatStateReach(CNWSCreature *pCreature, CNWSObject *pObject)
+{
+    if (pCreature->m_oidArea != pObject->m_oidArea)
+        return false;
+
+    const float fX = pCreature->m_vPosition.x - pObject->m_vPosition.x;
+    const float fY = pCreature->m_vPosition.y - pObject->m_vPosition.y;
+    const float fZ = pCreature->m_vPosition.z - pObject->m_vPosition.z;
+
+    return fX * fX + fY * fY + fZ * fZ <= 900.0f;
+}
+
+static Hooks::Hook s_BroadcastCombatStateToPartyHook = Hooks::HookFunction(
+    &CNWSCreature::BroadcastCombatStateToParty,
+    +[](CNWSCreature *thisPtr) -> void
+    {
+        if (!GetFastCombatStateBroadcast())
+        {
+            s_BroadcastCombatStateToPartyHook->CallOriginal<void>(thisPtr);
+            return;
+        }
+
+        auto *pServer = Globals::AppManager()->m_pServerExoApp;
+        const bool bVerify = GetFastCombatStateBroadcastVerify();
+
+        // What the engine's walk finds, gathered before anything is changed.
+        std::vector<ObjectID> byWalk;
+        if (bVerify && !thisPtr->m_bPlotObject)
+        {
+            if (auto *pFaction = thisPtr->GetFaction())
+            {
+                for (int32_t i = 0; i < pFaction->m_listFactionMembers.num; i++)
+                {
+                    auto *pPlayer = pServer->GetClientObjectByObjectId(pFaction->m_listFactionMembers.element[i]);
+                    auto *pObject = pPlayer ? pPlayer->GetGameObject() : nullptr;
+
+                    if (pObject && GetIsInCombatStateReach(thisPtr, pObject))
+                        byWalk.push_back(pObject->m_idSelf);
+                }
+            }
+        }
+
+        thisPtr->SetCombatState(true);
+
+        // Found first and told afterwards, so nothing the telling does can
+        // touch the list being read.
+        std::vector<CNWSCreature *> found;
+        if (!thisPtr->m_bPlotObject)
+        {
+            if (auto *pFaction = thisPtr->GetFaction())
+            {
+                for (auto *pPlayer : pServer->GetPlayerList())
+                {
+                    auto *pObject = pPlayer ? pPlayer->GetGameObject() : nullptr;
+                    if (!pObject || !GetIsInCombatStateReach(thisPtr, pObject))
+                        continue;
+
+                    // The faction first, which is one read: only a creature of
+                    // this faction is looked for on its list.
+                    auto *pCreature = pObject->AsNWSCreature();
+                    if (pCreature && pCreature->GetFaction() == pFaction &&
+                        pFaction->m_listFactionMembers.Contains(pObject->m_idSelf))
+                        found.push_back(pCreature);
+                }
+            }
+        }
+
+        if (bVerify)
+        {
+            std::vector<ObjectID> byPlayers;
+            for (auto *pCreature : found)
+                byPlayers.push_back(pCreature->m_idSelf);
+
+            std::sort(byWalk.begin(), byWalk.end());
+            std::sort(byPlayers.begin(), byPlayers.end());
+
+            static uint32_t s_nChecked = 0, s_nDiffered = 0;
+            s_nChecked++;
+
+            if (byWalk != byPlayers && s_nDiffered++ < 50)
+            {
+                std::string sWalk, sPlayers;
+                for (auto oid : byWalk)    sWalk    += Utils::ObjectIDToString(oid) + " ";
+                for (auto oid : byPlayers) sPlayers += Utils::ObjectIDToString(oid) + " ";
+                LOG_WARNING("COMBATSTATE: %x: the engine's walk finds [%s], the player list [%s]",
+                            thisPtr->m_idSelf, sWalk.c_str(), sPlayers.c_str());
+            }
+            else if (s_nChecked % 500 == 0)
+            {
+                LOG_INFO("COMBATSTATE: %u calls checked, %u differed", s_nChecked, s_nDiffered);
+            }
+        }
+
+        for (auto *pCreature : found)
+        {
+            pCreature->SetCombatState(true);
+            pCreature->SetExcitedState(1);
+        }
+    }, Hooks::Order::Early);
+
 // CNWSCreature::SetPVPPlayerLikesMe only MUTATES an entry it already finds in
 // m_pPVPList -- it never inserts one -- and GetPVPPlayerLikesMe returns TRUE
 // ("likes me") on a miss. The only caller of AddToPVPList in the whole binary is
