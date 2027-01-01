@@ -445,6 +445,26 @@ are kept in the object's storage as NWNX_Player's are, so they are dropped with 
 through a relog's TURD in the same way. NWNX_Player installs each of its hooks on the first call of
 its function, so a module that calls only these never has them.
 
+### ExtendEffectsByTag
+
+`NWNX_Risenholm_ExtendEffectsByTag(oObject, sTag, fDuration)` gives every temporary effect on `oObject`
+tagged `sTag`, and any effect linked to one, `fDuration` seconds from now, where it is. Nothing is
+removed or applied, so no effect event fires and nothing is sent to anyone. It returns how many effects
+that was; with a duration of 0 or less it only counts them.
+
+It is for an aura's bonus, which lasts a little longer than the aura's pulse so that an ally out of
+reach loses it unaided. Each pulse used to take the bonus off and put the same one on again.
+
+### GetHasEffectByCreatorAndSpellId
+
+`NWNX_Risenholm_GetHasEffectByCreatorAndSpellId(oObject, oCreator, nSpellId)` is TRUE if `oObject` has an
+effect made by `oCreator` with that spell id, among the effects a script's `GetFirstEffect` and
+`GetNextEffect` would show it (exposed, and temporary or permanent). The module's loop over them was
+most of what a Contagion cost with a crowd of carriers together.
+
+`NWNX_Risenholm_GetEffectCallsSupported` returns 1 in a build that has this and `ExtendEffectsByTag`; a
+later build with more such calls returns a higher number.
+
 ### SetObjectUpdateMessageLimit
 
 `NWNX_Risenholm_SetObjectUpdateMessageLimit(nLimit)` sets the most bytes of game object updates the

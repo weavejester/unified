@@ -877,6 +877,127 @@ NWNX_EXPORT ArgumentStack RemoveEffectsByTag(ArgumentStack&& args)
     return nRemoved;
 }
 
+// Give the temporary effects on an object that carry a tag a new length of
+// time from now, where they are.
+//
+// An aura gives each ally in it a bonus that lasts a little longer than its
+// own pulse, so that an ally it can no longer reach loses the bonus by
+// itself. To keep the bonus going, each pulse took it off and put the same
+// one on again: for every ally, every pulse, an effect removed and one
+// applied, each with its NWNX events and the module's handler for them, and
+// the creature's figures worked out afresh. This gives the effects already
+// there their time again instead, so nothing is removed, applied, or sent.
+//
+// The expiry is worked out as CNWSObject::ApplyEffect works it out: the world
+// time now, plus the duration as days and a time of day.
+// CNWSObject::UpdateEffectList compares each temporary effect's expiry with
+// the time at every update and keeps nothing of its own about it, so a later
+// expiry is simply a later end (both read from the 8193.37 decompile).
+//
+// The effects of one link share an id, and all of them are given the time,
+// tagged or not. A duration of 0 or less changes nothing, and only counts.
+// Returns how many temporary effects carry the tag or are linked to one that
+// does.
+NWNX_EXPORT ArgumentStack ExtendEffectsByTag(ArgumentStack&& args)
+{
+    auto *pObject = ExtractNWSObject(args);
+    const auto sTag = args.extract<std::string>();
+    const auto fDuration = args.extract<float>();
+
+    if (!pObject) return 0;
+
+    const CExoString cTag(sTag.c_str());
+    std::vector<uint64_t> aIds;
+    auto &effects = pObject->m_appliedEffects;
+
+    for (int32_t i = 0; i < effects.num; i++)
+    {
+        auto *pEffect = effects.element[i];
+
+        // Duration type 1 is temporary, as the engine tests it.
+        if (pEffect && (pEffect->m_nSubType & 7) == 1 && pEffect->m_sCustomTag == cTag &&
+            std::find(aIds.begin(), aIds.end(), pEffect->m_nID) == aIds.end())
+            aIds.push_back(pEffect->m_nID);
+    }
+
+    if (aIds.empty()) return 0;
+
+    uint32_t nDay = 0, nTime = 0, nExpiryDay = 0, nExpiryTime = 0;
+
+    if (fDuration > 0.0f)
+    {
+        auto *pTimer = Globals::AppManager()->m_pServerExoApp->GetWorldTimer();
+        pTimer->GetWorldTime(&nDay, &nTime);
+        pTimer->AddWorldTimes(nDay, nTime, pTimer->GetCalendarDayFromSeconds(fDuration),
+                              pTimer->GetTimeOfDayFromSeconds(fDuration), &nExpiryDay, &nExpiryTime);
+    }
+
+    int32_t nExtended = 0;
+
+    for (int32_t i = 0; i < effects.num; i++)
+    {
+        auto *pEffect = effects.element[i];
+
+        if (!pEffect || (pEffect->m_nSubType & 7) != 1 ||
+            std::find(aIds.begin(), aIds.end(), pEffect->m_nID) == aIds.end())
+            continue;
+
+        if (fDuration > 0.0f)
+        {
+            pEffect->m_fDuration = fDuration;
+            pEffect->m_nExpiryCalendarDay = nExpiryDay;
+            pEffect->m_nExpiryTimeOfDay = nExpiryTime;
+        }
+
+        nExtended++;
+    }
+
+    return nExtended;
+}
+
+// Whether an object carries an effect made by oidCreator with spell id nSpellId,
+// among the effects a script's GetFirstEffect and GetNextEffect would show it:
+// the exposed ones that are temporary or permanent
+// (CNWSVirtualMachineCommands::ExecuteCommandGetEffect, 8193.37 decompile).
+// The module's own loop over them, three engine calls an effect, was most of
+// what a Contagion cost with a crowd of carriers together: each carrier asks
+// it of every creature round it, every three seconds, for the Contagion and
+// again for each effect it spreads.
+NWNX_EXPORT ArgumentStack GetHasEffectByCreatorAndSpellId(ArgumentStack&& args)
+{
+    auto *pObject = ExtractNWSObject(args);
+    const auto oidCreator = args.extract<ObjectID>();
+    const auto nSpellId = args.extract<int32_t>();
+
+    if (!pObject) return 0;
+
+    auto &effects = pObject->m_appliedEffects;
+
+    for (int32_t i = 0; i < effects.num; i++)
+    {
+        const auto *pEffect = effects.element[i];
+        if (!pEffect || !pEffect->m_bExpose)
+            continue;
+
+        const uint16_t nDurationType = pEffect->m_nSubType & 7;
+        if (nDurationType != 1 && nDurationType != 2)
+            continue;
+
+        if (pEffect->m_oidCreator == oidCreator && pEffect->m_nSpellId == (uint32_t)nSpellId)
+            return 1;
+    }
+
+    return 0;
+}
+
+// Which of these calls on an object's effects this build has, so the module
+// can tell it from an older one: 1 for ExtendEffectsByTag and
+// GetHasEffectByCreatorAndSpellId. A later build with more answers higher.
+NWNX_EXPORT ArgumentStack GetEffectCallsSupported(ArgumentStack&&)
+{
+    return (int32_t)1;
+}
+
 // ---------------------------------------------------------------------------
 // DM visibility
 // ---------------------------------------------------------------------------

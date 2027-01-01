@@ -134,6 +134,26 @@ int NWNX_Risenholm_GetHasEffectWithStringParam(object oObject, int nIndex, strin
 /// @return The number of effects removed.
 int NWNX_Risenholm_RemoveEffectsByTag(object oObject, string sTag);
 
+/// @brief Give every temporary effect on oObject tagged exactly sTag, and any effect linked to one,
+/// fDuration seconds from now, where it is: nothing is removed or applied, so no effect event fires and
+/// nothing is sent to anyone. For an aura's bonus, which each pulse used to take off and put back.
+/// Call it through pw_inc_effect's KeepEffectsByTag, which falls back on an older plugin.
+/// @param fDuration The seconds they are to have left. 0 or less changes nothing, and only counts.
+/// @return How many effects that is.
+int NWNX_Risenholm_ExtendEffectsByTag(object oObject, string sTag, float fDuration);
+
+/// @brief TRUE if oObject has an effect made by oCreator with spell id nSpellId, among the effects
+/// GetFirstEffect and GetNextEffect show a script: as a loop over those would find, at a fraction of the
+/// cost. Call it through pw_inc_effect's GetHasEffectByCreatorAndSpellId, which falls back on an older
+/// plugin.
+int NWNX_Risenholm_GetHasEffectByCreatorAndSpellId(object oObject, object oCreator, int nSpellId);
+
+/// @brief Which of the calls on an object's effects this build of the plugin has: 1 for
+/// NWNX_Risenholm_ExtendEffectsByTag and NWNX_Risenholm_GetHasEffectByCreatorAndSpellId. An older build
+/// logs an error for the call and gives 0, so ask once a module load and keep the answer
+/// (pw_inc_effect's GetEffectCallsLevel).
+int NWNX_Risenholm_GetEffectCallsSupported();
+
 /// @brief TRUE if oCreature is a DM avatar the players can see, ie. one who has
 /// pressed Appear on the DM client. A DM logs in unmanifested and Disappear puts
 /// him back that way; while he is, the engine leaves him out of other creatures'
@@ -1312,5 +1332,29 @@ void NWNX_Risenholm_SetObjectHiliteColorOverride(object oPlayer, object oObject,
 int NWNX_Risenholm_GetPlayerOverridesSupported()
 {
     NWNXCall(NWNX_Risenholm, "GetPlayerOverridesSupported");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_ExtendEffectsByTag(object oObject, string sTag, float fDuration)
+{
+    NWNXPushFloat(fDuration);
+    NWNXPushString(sTag);
+    NWNXPushObject(oObject);
+    NWNXCall(NWNX_Risenholm, "ExtendEffectsByTag");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_GetHasEffectByCreatorAndSpellId(object oObject, object oCreator, int nSpellId)
+{
+    NWNXPushInt(nSpellId);
+    NWNXPushObject(oCreator);
+    NWNXPushObject(oObject);
+    NWNXCall(NWNX_Risenholm, "GetHasEffectByCreatorAndSpellId");
+    return NWNXPopInt();
+}
+
+int NWNX_Risenholm_GetEffectCallsSupported()
+{
+    NWNXCall(NWNX_Risenholm, "GetEffectCallsSupported");
     return NWNXPopInt();
 }
