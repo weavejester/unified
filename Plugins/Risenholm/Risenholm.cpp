@@ -128,8 +128,10 @@ static bool s_AddItemCastSpellGrenadeAction;
 // them by another route -- CopyArea instances, objects created before the
 // hooks saw them -- and is meant to be called from OnModuleLoad.
 //
-// Switches, each default off, in the NWNX Optimizations style so the start-up
-// script can turn them on and off one at a time:
+// Switches, each default on, so the start-up script can turn them off one at a
+// time (NWNX_RISENHOLM_TRIM_AI_IDLE_PLACEABLES=n) to test against stock
+// behaviour. Until 2027-01-02 each was default off, in the NWNX Optimizations
+// style, and turned on by the start-up script:
 //   NWNX_RISENHOLM_TRIM_AI_STATIC_PLACEABLES   static placeables
 //   NWNX_RISENHOLM_TRIM_AI_IDLE_PLACEABLES     idle non-static placeables
 //   NWNX_RISENHOLM_TRIM_AI_ITEMS               items without effects
@@ -160,11 +162,11 @@ static const TrimAISwitches& GetTrimAISwitches()
     static const TrimAISwitches s_switches = []() -> TrimAISwitches
     {
         TrimAISwitches c;
-        c.bStaticPlaceables = Config::Get<bool>("TRIM_AI_STATIC_PLACEABLES", false);
-        c.bIdlePlaceables   = Config::Get<bool>("TRIM_AI_IDLE_PLACEABLES", false);
-        c.bItems            = Config::Get<bool>("TRIM_AI_ITEMS", false);
-        c.bIdleDoors        = Config::Get<bool>("TRIM_AI_IDLE_DOORS", false);
-        c.bIdleTriggers     = Config::Get<bool>("TRIM_AI_IDLE_TRIGGERS", false);
+        c.bStaticPlaceables = Config::Get<bool>("TRIM_AI_STATIC_PLACEABLES", true);
+        c.bIdlePlaceables   = Config::Get<bool>("TRIM_AI_IDLE_PLACEABLES", true);
+        c.bItems            = Config::Get<bool>("TRIM_AI_ITEMS", true);
+        c.bIdleDoors        = Config::Get<bool>("TRIM_AI_IDLE_DOORS", true);
+        c.bIdleTriggers     = Config::Get<bool>("TRIM_AI_IDLE_TRIGGERS", true);
 
         LOG_INFO("AI update list trimming: static placeables %s, idle placeables %s, items %s, idle doors %s, idle triggers %s",
                  c.bStaticPlaceables ? "on" : "off", c.bIdlePlaceables ? "on" : "off", c.bItems ? "on" : "off",
