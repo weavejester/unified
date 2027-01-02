@@ -118,8 +118,9 @@ static bool s_AddItemCastSpellGrenadeAction;
 // both are removed as they are added to an area.
 // Items are taken out as they are constructed. Both are put back the moment something
 // arrives that AIUpdate would have to process: an applied effect
-// (CNWSObject::ApplyEffect), or for a placeable a queued action (handled
-// inside this file's existing CNWSObject::AddAction hook further down). Membership is tracked by the engine's own
+// (CNWSObject::ApplyEffect), a queued action (this file's CNWSObject::AddAction
+// hook further down, and the CNWSObject::AddActionToFront hook below), or a
+// heartbeat script set on one that had none. Membership is tracked by the engine's own
 // m_nAILevel: RemoveObject sets it to -1, AddObject treats anything other than
 // -1 as "already listed", so -1 is exactly "in no list".
 //
@@ -207,10 +208,10 @@ static bool GetIsTrimmablePlaceable(CNWSObject *pObject)
     // 0x150, 0x4fc). Containers are left in as well: there are 29 of them and
     // their open/close bookkeeping is not worth reasoning about for the gain.
     //
-    // Known limit: a script that later assigns a heartbeat to one of these
-    // with SetEventScript would not get its beats until something else puts
-    // the object back (an effect or an action). Nothing in the module does
-    // that today; pw_oh_* scripts only ever CLEAR placeable heartbeats.
+    // A script that later assigns a heartbeat to one of these with
+    // SetEventScript puts it back (s_TrimEventScriptHook below). Nothing in
+    // the module did that on 2027-01-01; pw_oh_* scripts only ever CLEAR
+    // placeable heartbeats.
     return pPlaceable->m_sScripts[PLACEABLE_SCRIPT_HEARTBEAT].IsEmpty() &&
            !pPlaceable->m_bDieWhenEmpty &&
            !pPlaceable->m_bHasInventory;
@@ -368,6 +369,86 @@ static Hooks::Hook s_TrimApplyEffectHook = Hooks::HookFunction(&CNWSObject::Appl
             RestoreToAIList(pObject);
 
         s_TrimApplyEffectHook->CallOriginal<void>(pObject, pEffect, bLoadingGame, bInitialApplication);
+    }, Hooks::Order::Earliest);
+
+// The action queue has a second way in. CNWSObject::AddAction adds at the
+// back, and the AddAction hook further down puts a trimmed object back for
+// it. CNWSObject::AddActionToFront adds at the front, and until 2027-01-01
+// nothing here watched it. PlayAnimation goes that way: it clears the queue
+// and puts its action at the front (ExecuteCommandPlayAnimation at 0x6d1183:
+// ClearAllActions, then AddActionToFront), where ActionPlayAnimation goes to
+// AddAction at 0x6d0b58 (8193.37 disassembly). So a trimmed placeable told to
+// PlayAnimation kept the action in its queue for good, in no list, and
+// nothing ever ran it. That is why production set TRIM_AI_IDLE_PLACEABLES to
+// n in September 2026 ("this seems to stop transition placeables working"):
+// a trapdoor's pw_ou_trapdoor opens it with PlayAnimation at the first use,
+// and lets a creature through at the next only if GetIsOpen, which it never
+// was. It is also the state animation that never played on the Dredgers'
+// hull breach, for which dev set the switch to n on 2026-10-07.
+// ActionPlayAnimation worked all along, which hid the cause.
+//
+// Reproduced and fixed on dev 2027-01-01 with that switch on: PlayAnimation
+// on a placeable made idle left its Animation field at 0 for 14 s, and with
+// this hook it changed within a second. The trapdoor likewise on 2027-01-02,
+// on throwaway servers side by side: used twice by a creature, it stayed
+// shut without this hook, and with it opened at the first use, let the
+// creature through at the second, and shut itself 30 s later.
+//
+// That leaves no way into a queue from outside it unwatched. Of the other
+// script commands that call AddActionToFront, DoDoorAction and JumpToObject
+// act only for a creature, and PlayAnimation on a door sets its state at once
+// with no action. The other callers of CExoLinkedListInternal's four inserts
+// that touch an action queue are AddActionAfterFront, which only
+// CNWSCreature's equip and unequip use, and RunActions and
+// AIActionPlayAnimation, which run only for an object that is in a list
+// already (from the same disassembly, by listing every caller).
+static Hooks::Hook s_TrimAddActionToFrontHook = Hooks::HookFunction(&CNWSObject::AddActionToFront,
+    +[](CNWSObject *thisPtr, uint32_t nActionId, uint16_t nGroupId, uint32_t nParamType1, void *pParameter1, uint32_t nParamType2, void *pParameter2,
+               uint32_t nParamType3, void *pParameter3, uint32_t nParamType4, void *pParameter4, uint32_t nParamType5, void *pParameter5, uint32_t nParamType6, void *pParameter6,
+               uint32_t nParamType7, void *pParameter7, uint32_t nParamType8, void *pParameter8, uint32_t nParamType9, void *pParameter9, uint32_t nParamType10, void *pParameter10,
+               uint32_t nParamType11, void *pParameter11, uint32_t nParamType12, void *pParameter12) -> void
+    {
+        if (TrimAIListsEnabled())
+            RestoreToAIList(thisPtr);
+
+        s_TrimAddActionToFrontHook->CallOriginal<void>(thisPtr, nActionId, nGroupId,
+                                                       nParamType1, pParameter1, nParamType2, pParameter2, nParamType3, pParameter3,
+                                                       nParamType4, pParameter4, nParamType5, pParameter5, nParamType6, pParameter6,
+                                                       nParamType7, pParameter7, nParamType8, pParameter8, nParamType9, pParameter9,
+                                                       nParamType10, pParameter10, nParamType11, pParameter11, nParamType12, pParameter12);
+    }, Hooks::Order::Earliest);
+
+// A heartbeat script given to a placeable, door, or trigger that had none
+// ends its idleness too, and nothing else would put it back: on dev
+// (2027-01-01) a heartbeat set on a trimmed placeable had not run once 14 s
+// later. GetEventScript and SetEventScript are one command
+// (ExecuteCommandEventScriptManagement), which writes the script slot in
+// place, so there is no setter to hook: the object, its first argument, is
+// read off the stack and put back, as s_SetItemStackSizeHook does, and looked
+// at again once the command has run.
+static Hooks::Hook s_TrimEventScriptHook = Hooks::HookFunction(&CNWSVirtualMachineCommands::ExecuteCommandEventScriptManagement,
+    +[](CNWSVirtualMachineCommands *pThis, int32_t nCommandId, int32_t nParameters) -> int32_t
+    {
+        if (!TrimAIListsEnabled())
+            return s_TrimEventScriptHook->CallOriginal<int32_t>(pThis, nCommandId, nParameters);
+
+        ObjectID oidObject = Constants::OBJECT_INVALID;
+
+        if (!g_pVirtualMachine->StackPopObject(&oidObject))
+            return Constants::VMError::StackUnderflow;
+
+        if (!g_pVirtualMachine->StackPushObject(oidObject))
+            return Constants::VMError::StackOverflow;
+
+        auto nResult = s_TrimEventScriptHook->CallOriginal<int32_t>(pThis, nCommandId, nParameters);
+
+        if (auto *pObject = Utils::AsNWSObject(Utils::GetGameObject(oidObject)))
+        {
+            if (pObject->m_nAILevel == -1 && !GetIsTrimmable(pObject))
+                RestoreToAIList(pObject);
+        }
+
+        return nResult;
     }, Hooks::Order::Earliest);
 
 
@@ -3315,7 +3396,8 @@ static Hooks::Hook s_AddActionHook = Hooks::HookFunction(&CNWSObject::AddAction,
     {
         // AI update list trimming (see the block near the top of this file):
         // a trimmed placeable that is handed an action has to be back in the
-        // list for the action to ever run.
+        // list for the action to ever run. s_TrimAddActionToFrontHook does
+        // the same for an action put at the front of the queue.
         if (TrimAIListsEnabled())
             RestoreToAIList(thisPtr);
 
